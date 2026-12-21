@@ -44,7 +44,11 @@ jobs:
           retention-days: 7
 
   npm:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'BeanPaste233/magpie_pelican_eval'
+    # GitHub discovery and releases work without an npm publisher account.
+    if: >-
+      vars.PUBLISH_NPM == 'true' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.repository == 'BeanPaste233/magpie_pelican_eval'
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
