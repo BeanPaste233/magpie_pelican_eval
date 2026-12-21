@@ -1,0 +1,64 @@
+{
+  "name": "magpie-pelican-eval",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Magpie page plugin: Pelican drawing test with manual account scores, feeding Magpie's official account routing gate.",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "lib",
+    "page",
+    "ui",
+    "README.md",
+    "LICENSE",
+    "docs",
+    "test",
+    "scripts"
+  ],
+  "engines": {
+    "node": ">=22",
+    "magpie": ">=0.1.7013"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "pack:release": "node scripts/pack.mjs"
+  },
+  "keywords": [
+    "magpie-plugin",
+    "magpie-page",
+    "pelican"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "鹈鹕测评",
+    "page": {
+      "title": "Pelican Eval",
+      "titles": {
+        "zh": "鹈鹕测评",
+        "zh-TW": "鵜鶘評測"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "keepAlive": true,
+      "service": {
+        "port": 3491,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3491
+    },
+    "permissions": [],
+    "icon": "page/icon.svg"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BeanPaste233/magpie_pelican_eval.git"
+  },
+  "homepage": "https://github.com/BeanPaste233/magpie_pelican_eval#readme",
+  "bugs": {
+    "url": "https://github.com/BeanPaste233/magpie_pelican_eval/issues"
+  },
+  "author": "BeanPaste233"
+}

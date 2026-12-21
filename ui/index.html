@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>鹈鹕测评</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">🦤</div>
+    <div><h1>鹈鹕测评</h1><p class="subtitle">ChatGPT · 人工评分 · 官方调度</p></div>
+  </div>
+  <div class="top-status"><span id="admin-badge" class="pill neutral">检查管理 key…</span><span id="account-count" class="muted"></span></div>
+</header>
+<main class="main">
+  <div id="notice" class="notice" role="alert" hidden></div>
+
+  <section class="card">
+    <div class="card-title-row"><h2>调度联动</h2><span class="tag">首版：ChatGPT 订阅账号</span></div>
+    <p class="help">降智和恢复可调度会调用 Magpie 本机管理 API 开关账号。需要一把专用的 <code>admin local</code> gateway key；它只保存在本插件服务端，不回显到页面。</p>
+    <div class="inline-form">
+      <label class="field grow"><span>本机管理 gateway key</span><input id="admin-key" type="password" autocomplete="off" spellcheck="false" placeholder="保存后不会回显；如已配置可留空"></label>
+      <button id="admin-save" class="btn primary" type="button">保存 key</button>
+      <button id="admin-clear" class="btn" type="button">清除本地 key</button>
+      <span id="admin-status" class="inline-status"></span>
+    </div>
+    <details class="details">
+      <summary>怎么创建这把 key？</summary>
+      <pre class="codeblock">magpie gateway-key add "Pelican Eval Admin"
+magpie gateway-key admin &lt;id&gt; local</pre>
+      <p class="help">把第一条输出的一次性 secret 填到上面。第二行只授予本机管理权限；不要设成 any。环境变量 <code>MAGPIE_PELICAN_ADMIN_KEY</code> 也可以提供，且优先于这里保存的 key。</p>
+    </details>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>发起鹈鹕测试</h2>
+      <p class="help">先勾选账号，再从它们共同可用的模型里选一个；思考等级只列该模型声明的档位。测试会使用真实账号额度。</p>
+      <fieldset class="picker">
+        <legend><span class="step">1</span>选择 ChatGPT 账号</legend>
+        <div id="account-checks" class="account-checks"></div>
+      </fieldset>
+      <div class="form-row">
+        <label class="field grow"><span><span class="step">2</span>模型</span><select id="model-select" disabled><option value="">先勾选账号</option></select></label>
+        <label class="field"><span><span class="step">3</span>思考等级</span><select id="effort-select" disabled><option value="">选择模型后可用</option></select></label>
+        <label class="field narrow"><span><span class="step">4</span>次数</span><input id="run-count" type="number" min="1" max="10" step="1" value="1"></label>
+      </div>
+      <p id="run-hint" class="help"></p>
+      <div class="action-line"><button id="start-btn" class="btn primary" type="button" disabled>开始测试</button><span id="run-feedback" class="inline-status" role="status"></span></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title-row"><h2>账号状态</h2><button id="restore-owned" class="btn small" type="button">恢复本插件关闭的账号</button></div>
+      <p class="help">两种调度状态：<b class="state-ok">可调度</b> / <b class="state-bad">降智</b>。默认评分 &lt; 阈值即为降智；也可以直接覆盖状态。降智时插件通过官方账号 Off 退出调度。</p>
+      <div id="account-list" class="account-list"></div>
+      <p id="restore-feedback" class="inline-status"></p>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="card-title-row"><h2>测试记录</h2><span class="muted">点击「查看 / 评分」打开手动评审</span></div>
+    <div id="runs-list" class="runs-list"></div>
+  </section>
+
+  <section id="review-panel" class="card review-panel" hidden>
+    <div class="card-title-row">
+      <div><h2 id="review-title">鹈鹕测试结果</h2><p id="review-sub" class="help"></p></div>
+      <button id="review-close" class="btn small" type="button">关闭</button>
+    </div>
+    <div id="review-status" class="inline-status" role="status"></div>
+    <div class="review-grid">
+      <div class="preview-box">
+        <h3>渲染预览</h3>
+        <iframe id="review-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="鹈鹕输出预览" hidden></iframe>
+        <p id="review-no-preview" class="help" hidden>回答中没有提取到完整的 HTML 代码块；请查看下面的原始回答。</p>
+      </div>
+      <div class="review-side">
+        <h3>评审信息</h3>
+        <dl id="review-meta" class="meta"></dl>
+        <label class="check-line"><input id="blind-toggle" type="checkbox"> 盲评：隐藏账号名</label>
+      </div>
+    </div>
+    <details class="details" open>
+      <summary>原始回答</summary>
+      <pre id="review-raw" class="raw-text"></pre>
+    </details>
+    <form id="score-form" class="score-form">
+      <div class="form-row">
+        <div class="field grow"><span>人工评分（0–100）</span>
+          <div class="score-inputs">
+            <input id="score-range" type="range" min="0" max="100" step="1" value="60" aria-label="评分滑块">
+            <input id="score-number" type="number" min="0" max="100" step="1" value="60" aria-label="评分数值">
+          </div>
+        </div>
+        <label class="field"><span>最终状态</span>
+          <select id="state-override">
+            <option value="">按阈值换算</option>
+            <option value="schedulable">强制可调度</option>
+            <option value="degraded">强制降智</option>
+          </select>
+        </label>
+      </div>
+      <label class="field"><span>备注</span><textarea id="score-note" rows="2" maxlength="1000" placeholder="例如：构图完整，车轮和鸟嘴清楚"></textarea></label>
+      <div class="action-line"><button id="score-save" class="btn primary" type="submit">保存评分并应用</button><span id="score-feedback" class="inline-status" role="status"></span></div>
+    </form>
+  </section>
+
+  <section class="card settings-card">
+    <h2>评分阈值</h2>
+    <p class="help">默认 60：人工评分 ≥ 阈值算可调度，&lt; 阈值算降智。修改阈值只会重算「按评分换算」的账号；手动覆盖或「恢复」的账号不变。阈值变化会按新结果应用官方开关。</p>
+    <div class="inline-form"><label class="field narrow"><span>阈值（0–100）</span><input id="threshold-input" type="number" min="0" max="100" step="1" value="60"></label><button id="threshold-save" class="btn" type="button">保存阈值</button><span id="threshold-feedback" class="inline-status"></span></div>
+  </section>
+
+  <footer class="foot">鹈鹕只是取证，人才是裁判。这里记录的是人工的调度判断，不是自动模型识别。模型与题面版本：pelican-original-v1。</footer>
+</main>
+<script>window.__pelican_eval_token = "__PELICAN_TOKEN__";</script>
+<script src="./app.js" defer></script>
+</body>
+</html>
