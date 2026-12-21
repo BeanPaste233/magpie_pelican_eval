@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { listenHTTP } from './ports.mjs';
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -92,8 +93,7 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
       }
     }
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
+  const port = await listenHTTP(server);
   return {
     url: 'http://127.0.0.1:' + port,
     state,

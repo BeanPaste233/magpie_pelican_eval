@@ -9,114 +9,142 @@
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <div class="brand-mark" aria-hidden="true">🦤</div>
-    <div><h1>鹈鹕测评</h1><p class="subtitle">ChatGPT · 人工评分 · 官方调度</p></div>
-  </div>
-  <div class="top-status"><span id="admin-badge" class="pill neutral">检查管理 key…</span><span id="account-count" class="muted"></span></div>
-</header>
 <main class="main">
+  <header class="topbar">
+    <h1><img src="./favicon.svg" alt="" width="32" height="32">鹈鹕测评</h1>
+    <button id="refresh" class="btn" type="button">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>刷新
+    </button>
+  </header>
   <div id="notice" class="notice" role="alert" hidden></div>
 
-  <section class="card">
-    <div class="card-title-row"><h2>调度联动</h2><span class="tag">首版：ChatGPT 订阅账号</span></div>
-    <p class="help">降智和恢复可调度会调用 Magpie 本机管理 API 开关账号。需要一把专用的 <code>admin local</code> gateway key；它只保存在本插件服务端，不回显到页面。</p>
-    <div class="inline-form">
-      <label class="field grow"><span>本机管理 gateway key</span><input id="admin-key" type="password" autocomplete="off" spellcheck="false" placeholder="保存后不会回显；如已配置可留空"></label>
-      <button id="admin-save" class="btn primary" type="button">保存 key</button>
-      <button id="admin-clear" class="btn" type="button">清除本地 key</button>
-      <span id="admin-status" class="inline-status"></span>
-    </div>
-    <details class="details">
-      <summary>怎么创建这把 key？</summary>
-      <pre class="codeblock">magpie gateway-key add "Pelican Eval Admin"
-magpie gateway-key admin &lt;id&gt; local</pre>
-      <p class="help">把第一条输出的一次性 secret 填到上面。第二行只授予本机管理权限；不要设成 any。环境变量 <code>MAGPIE_PELICAN_ADMIN_KEY</code> 也可以提供，且优先于这里保存的 key。</p>
-    </details>
-  </section>
-
-  <div class="grid">
-    <section class="card">
-      <h2>发起鹈鹕测试</h2>
-      <p class="help">先勾选账号，再从它们共同可用的模型里选一个；思考等级只列该模型声明的档位。测试会使用真实账号额度。</p>
-      <fieldset class="picker">
-        <legend><span class="step">1</span>选择 ChatGPT 账号</legend>
-        <div id="account-checks" class="account-checks"></div>
-      </fieldset>
-      <div class="form-row">
-        <label class="field grow"><span><span class="step">2</span>模型</span><select id="model-select" disabled><option value="">先勾选账号</option></select></label>
-        <label class="field"><span><span class="step">3</span>思考等级</span><select id="effort-select" disabled><option value="">选择模型后可用</option></select></label>
-        <label class="field narrow"><span><span class="step">4</span>次数</span><input id="run-count" type="number" min="1" max="10" step="1" value="1"></label>
+  <section class="card admin-card" aria-labelledby="admin-heading">
+    <div class="section-head">
+      <div class="heading">
+        <h2 id="admin-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6M10 7l2-2a5 5 0 0 1 7 7l-2 2M14 17l-2 2a5 5 0 0 1-7-7l2-2"/></svg>调度联动</h2>
+        <span id="admin-badge" class="pill neutral">检查中</span>
+        <span id="admin-status" class="inline-status" role="status"></span>
       </div>
-      <p id="run-hint" class="help"></p>
-      <div class="action-line"><button id="start-btn" class="btn primary" type="button" disabled>开始测试</button><span id="run-feedback" class="inline-status" role="status"></span></div>
-    </section>
-
-    <section class="card">
-      <div class="card-title-row"><h2>账号状态</h2><button id="restore-owned" class="btn small" type="button">恢复本插件关闭的账号</button></div>
-      <p class="help">两种调度状态：<b class="state-ok">可调度</b> / <b class="state-bad">降智</b>。默认评分 &lt; 阈值即为降智；也可以直接覆盖状态。降智时插件通过官方账号 Off 退出调度。</p>
-      <div id="account-list" class="account-list"></div>
-      <p id="restore-feedback" class="inline-status"></p>
-    </section>
-  </div>
-
-  <section class="card">
-    <div class="card-title-row"><h2>测试记录</h2><span class="muted">点击「查看 / 评分」打开手动评审</span></div>
-    <div id="runs-list" class="runs-list"></div>
+      <button id="admin-toggle" type="button" class="btn" aria-expanded="false" aria-controls="admin-fields">
+        管理密钥<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+    <div id="admin-fields" hidden>
+      <p class="help">评分后自动同步 Magpie 账号开关。恢复调度时，只会开启本插件关闭的账号。</p>
+      <div class="admin-form">
+        <input id="admin-key" type="password" aria-label="本机管理密钥" autocomplete="off" spellcheck="false" placeholder="粘贴 admin local 网关密钥，保存后不回显">
+        <button id="admin-save" class="btn primary" type="button">保存密钥</button>
+        <button id="admin-clear" class="btn" type="button">清除本地密钥</button>
+      </div>
+      <details class="details">
+        <summary>如何创建管理密钥？</summary>
+        <pre class="codeblock">magpie gateway-key add "Pelican Eval Admin"
+magpie gateway-key admin &lt;id&gt; local</pre>
+        <p class="help">复制第一条命令输出的一次性密钥，第二条命令仅授予本机管理权限。密钥保存在插件服务端，环境变量 <code>MAGPIE_PELICAN_ADMIN_KEY</code> 优先。</p>
+      </details>
+    </div>
   </section>
 
-  <section id="review-panel" class="card review-panel" hidden>
-    <div class="card-title-row">
-      <div><h2 id="review-title">鹈鹕测试结果</h2><p id="review-sub" class="help"></p></div>
-      <button id="review-close" class="btn small" type="button">关闭</button>
+  <section id="test-config" class="card" aria-labelledby="config-heading">
+    <div class="section-head">
+      <h2 id="config-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>鹈鹕测试配置</h2>
+      <a class="jump" href="#accounts">前往账号<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6"/></svg></a>
     </div>
+    <div class="config-fields">
+      <label class="field"><span>模型</span><select id="model-select" disabled><option value="">读取模型中…</option></select></label>
+      <label class="field"><span>思考等级</span><select id="effort-select" disabled><option value="">默认</option></select></label>
+      <label class="field"><span>每个账号测试次数</span><input id="run-count" type="number" min="1" max="10" step="1" value="1" required></label>
+    </div>
+    <div class="threshold-row">
+      <div>
+        <h3><label for="threshold-input">评分阈值</label></h3>
+        <p class="help">低于阈值标记为降智，达到阈值即可调度。手动覆盖或恢复的账号不变。</p>
+      </div>
+      <div class="threshold-controls">
+        <input id="threshold-range" type="range" min="0" max="100" step="1" value="60" aria-label="调整评分阈值">
+        <input id="threshold-input" type="number" min="0" max="100" step="1" value="60" required>
+        <button id="threshold-save" class="btn" type="button">保存阈值</button>
+      </div>
+    </div>
+    <p id="threshold-feedback" class="inline-status" role="status"></p>
+  </section>
+
+  <section id="results" class="collection" aria-labelledby="results-heading">
+    <div class="section-head">
+      <div class="heading">
+        <h2 id="results-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7.5 15v-3m4.5 3V8m4.5 7v-5"/></svg>测试结果</h2>
+        <span id="run-total" class="count"></span>
+        <span id="run-summary" class="help"></span>
+      </div>
+      <button id="toggle-runs" class="btn small" type="button" aria-controls="runs-list" aria-expanded="false" hidden>展开全部</button>
+    </div>
+    <div id="runs-list" class="cards"></div>
+  </section>
+
+  <section id="accounts" class="collection" aria-labelledby="accounts-heading">
+    <div class="section-head">
+      <div class="heading">
+        <h2 id="accounts-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1"/></svg>账号状态</h2>
+        <span id="account-count" class="count"></span>
+        <button id="restore-owned" class="btn small" type="button" hidden>恢复本插件关闭的账号</button>
+      </div>
+      <div class="run-actions">
+        <label class="check-line"><input type="checkbox" id="select-all" disabled>全选匹配账号</label>
+        <button id="start-btn" class="btn primary" type="button" disabled>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.8a1 1 0 0 1 1.5-.9l12 7.2a1 1 0 0 1 0 1.8l-12 7.2A1 1 0 0 1 6 19.2Z"/></svg>开始测试
+        </button>
+      </div>
+    </div>
+    <p id="run-hint" class="help" aria-live="polite"></p>
+    <p id="run-feedback" class="inline-status" role="status"></p>
+    <p id="restore-feedback" class="inline-status" role="status"></p>
+    <div id="account-list" class="cards"></div>
+  </section>
+</main>
+
+<dialog id="review-panel" aria-labelledby="review-title" hidden>
+  <div class="section-head review-head">
+    <div><h2 id="review-title">鹈鹕测试结果</h2><p id="review-sub" class="help"></p></div>
+    <button id="review-close" class="btn small" type="button" autofocus>关闭</button>
+  </div>
+  <div class="review-body">
     <div id="review-status" class="inline-status" role="status"></div>
     <div class="review-grid">
       <div class="preview-box">
         <h3>渲染预览</h3>
         <iframe id="review-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="鹈鹕输出预览" hidden></iframe>
-        <p id="review-no-preview" class="help" hidden>回答中没有提取到完整的 HTML 代码块；请查看下面的原始回答。</p>
+        <p id="review-no-preview" class="help" hidden>未提取到完整的 HTML，请查看原始回答。</p>
+        <details class="details">
+          <summary>原始回答</summary>
+          <pre id="review-raw" class="raw-text"></pre>
+        </details>
       </div>
       <div class="review-side">
-        <h3>评审信息</h3>
+        <div class="section-head"><h3>评审信息</h3><label class="check-line"><input id="blind-toggle" type="checkbox">隐藏账号名</label></div>
         <dl id="review-meta" class="meta"></dl>
-        <label class="check-line"><input id="blind-toggle" type="checkbox"> 盲评：隐藏账号名</label>
+        <form id="score-form" class="score-form">
+          <div class="form-row">
+            <div class="field grow"><span>人工评分（0–100）</span>
+              <div class="score-inputs">
+                <input id="score-range" type="range" min="0" max="100" step="1" value="60" aria-label="评分滑块">
+                <input id="score-number" type="number" min="0" max="100" step="1" value="60" aria-label="评分数值">
+              </div>
+            </div>
+            <label class="field"><span>最终状态</span>
+              <select id="state-override">
+                <option value="">按阈值换算</option>
+                <option value="schedulable">强制可调度</option>
+                <option value="degraded">强制降智</option>
+              </select>
+            </label>
+          </div>
+          <label class="field"><span>备注</span><textarea id="score-note" rows="2" maxlength="1000" placeholder="例如：构图完整，车轮和鸟嘴清楚"></textarea></label>
+          <div class="action-line"><button id="score-save" class="btn primary" type="submit">保存评分并应用</button><span id="score-feedback" class="inline-status" role="status"></span></div>
+        </form>
       </div>
     </div>
-    <details class="details" open>
-      <summary>原始回答</summary>
-      <pre id="review-raw" class="raw-text"></pre>
-    </details>
-    <form id="score-form" class="score-form">
-      <div class="form-row">
-        <div class="field grow"><span>人工评分（0–100）</span>
-          <div class="score-inputs">
-            <input id="score-range" type="range" min="0" max="100" step="1" value="60" aria-label="评分滑块">
-            <input id="score-number" type="number" min="0" max="100" step="1" value="60" aria-label="评分数值">
-          </div>
-        </div>
-        <label class="field"><span>最终状态</span>
-          <select id="state-override">
-            <option value="">按阈值换算</option>
-            <option value="schedulable">强制可调度</option>
-            <option value="degraded">强制降智</option>
-          </select>
-        </label>
-      </div>
-      <label class="field"><span>备注</span><textarea id="score-note" rows="2" maxlength="1000" placeholder="例如：构图完整，车轮和鸟嘴清楚"></textarea></label>
-      <div class="action-line"><button id="score-save" class="btn primary" type="submit">保存评分并应用</button><span id="score-feedback" class="inline-status" role="status"></span></div>
-    </form>
-  </section>
-
-  <section class="card settings-card">
-    <h2>评分阈值</h2>
-    <p class="help">默认 60：人工评分 ≥ 阈值算可调度，&lt; 阈值算降智。修改阈值只会重算「按评分换算」的账号；手动覆盖或「恢复」的账号不变。阈值变化会按新结果应用官方开关。</p>
-    <div class="inline-form"><label class="field narrow"><span>阈值（0–100）</span><input id="threshold-input" type="number" min="0" max="100" step="1" value="60"></label><button id="threshold-save" class="btn" type="button">保存阈值</button><span id="threshold-feedback" class="inline-status"></span></div>
-  </section>
-
-  <footer class="foot">鹈鹕只是取证，人才是裁判。这里记录的是人工的调度判断，不是自动模型识别。模型与题面版本：pelican-original-v1。</footer>
-</main>
+  </div>
+</dialog>
 <script>window.__pelican_eval_token = "__PELICAN_TOKEN__";</script>
 <script src="./app.js" defer></script>
 </body>

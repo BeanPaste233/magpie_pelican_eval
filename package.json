@@ -1,20 +1,17 @@
 {
   "name": "magpie-pelican-eval",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
   "type": "module",
-  "description": "Magpie page plugin: Pelican drawing test with manual account scores, feeding Magpie's official account routing gate.",
+  "description": "鹈鹕测评 · Compare ChatGPT subscription accounts in Magpie with a pelican drawing test, manual scores and optional account routing controls.",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
-    "lib",
+    "lib/*.mjs",
     "page",
     "ui",
+    "docs/screenshots/*.png",
     "README.md",
-    "LICENSE",
-    "docs",
-    "test",
-    "scripts"
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22",
@@ -25,9 +22,12 @@
     "pack:release": "node scripts/pack.mjs"
   },
   "keywords": [
+    "magpie",
     "magpie-plugin",
     "magpie-page",
-    "pelican"
+    "pelican",
+    "chatgpt",
+    "codex"
   ],
   "license": "MIT",
   "magpie": {
@@ -50,7 +50,11 @@
       "port": 3491
     },
     "permissions": [],
-    "icon": "page/icon.svg"
+    "icon": "https://raw.githubusercontent.com/BeanPaste233/magpie_pelican_eval/main/page/icon.svg",
+    "summary": {
+      "zh": "批量测试 ChatGPT 订阅账号，预览鹈鹕绘图并手动评分。可选按评分阈值联动 Magpie 账号开关。",
+      "en": "Compare ChatGPT subscriptions with the pelican drawing test. Preview results, score them manually and optionally apply scores to Magpie account routing."
+    }
   },
   "repository": {
     "type": "git",
@@ -60,5 +64,9 @@
   "bugs": {
     "url": "https://github.com/BeanPaste233/magpie_pelican_eval/issues"
   },
-  "author": "BeanPaste233"
+  "author": "BeanPaste233",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
 }

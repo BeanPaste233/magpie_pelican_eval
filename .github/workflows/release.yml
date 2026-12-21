@@ -1,0 +1,100 @@
+name: Verify and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pelican-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.16.0
+          package-manager-cache: false
+      - run: npm test
+      - name: Test Magpie Web in Chrome
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
+          node scripts/ui-smoke.mjs "$(command -v google-chrome)"
+      - run: npm run pack:release
+      - name: Exercise the packaged plugin inside Magpie Docker
+        run: bash scripts/docker-check.sh dist/*.tgz
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: plugin
+          path: |
+            dist/*.tgz
+            dist/*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  npm:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'BeanPaste233/magpie_pelican_eval'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.16.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: plugin
+      - name: Publish the verified tarball to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          sha256sum -c -- *.tgz.sha256
+          package="magpie-pelican-eval-${GITHUB_REF_NAME#v}.tgz"
+          test -f "$package"
+          # Allow retry after a partial release only for the exact same bytes.
+          url="https://registry.npmjs.org/magpie-pelican-eval/${GITHUB_REF_NAME#v}"
+          status=$(curl -sS -o npm-version.json -w '%{http_code}' "$url")
+          if [ "$status" = 200 ]; then
+            test "$(jq -r .dist.integrity npm-version.json)" = "sha512-$(openssl dgst -sha512 -binary "$package" | openssl base64 -A)"
+            exit 0
+          fi
+          test "$status" = 404
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$RUNNER_TEMP/publish.npmrc"
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/publish.npmrc"
+          fi
+          npm publish "./$package" --ignore-scripts --access public --provenance --registry=https://registry.npmjs.org/
+
+  github-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'BeanPaste233/magpie_pelican_eval'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: plugin
+      - name: Attach the same package and checksum to the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c -- *.tgz.sha256
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "鹈鹕测评 $GITHUB_REF_NAME" *.tgz *.tgz.sha256

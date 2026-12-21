@@ -1,8 +1,49 @@
 'use strict';
 const TOKEN = window.__pelican_eval_token;
 const $ = (sel) => document.querySelector(sel);
-const qTheme = new URLSearchParams(location.search).get('theme');
-if (qTheme === 'dark' || qTheme === 'light') document.documentElement.dataset.theme = qTheme;
+
+function syncTheme() {
+  const root = document.documentElement;
+  const initial = new URLSearchParams(location.search).get('theme');
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  const followSystem = () => { root.dataset.theme = system.matches ? 'dark' : 'light'; };
+  if (initial === 'dark' || initial === 'light') root.dataset.theme = initial;
+  else {
+    followSystem();
+    system.addEventListener('change', followSystem);
+  }
+  if (window.parent === window) return;
+
+  // Navigating from the launcher to this service replaces the Magpie bridge,
+  // but the same iframe still receives pluginpages.js messages from its host.
+  const colors = ['bg', 'card', 'pane', 'fg', 'fg-2', 'muted', 'line', 'accent', 'accent-soft', 'accent-fg', 'green', 'red', 'amber'];
+  let sequence = 0;
+  let pending;
+  function requestTheme() {
+    pending = `pelican-theme-${++sequence}`;
+    window.parent.postMessage({ magpie: 1, method: 'theme', id: pending }, '*');
+  }
+  window.addEventListener('message', ({ source, data: msg }) => {
+    if (source !== window.parent || msg?.magpie !== 1) return;
+    if (msg.event === 'visibility' && msg.data?.visible) { requestTheme(); return; }
+    const isReply = pending && msg.id === pending;
+    if (msg.event !== 'theme' && !isReply) return;
+    const theme = isReply ? msg.result : msg.data;
+    if (typeof theme?.dark !== 'boolean') return;
+    pending = null; // A newer push supersedes an outstanding query.
+    system.removeEventListener('change', followSystem);
+    root.dataset.theme = theme.dark ? 'dark' : 'light';
+    root.toggleAttribute('data-magpie-wall', theme.wall === true);
+    for (const key of colors) {
+      const value = theme.tokens?.[key];
+      if (typeof value === 'string' && CSS.supports('color', value)) root.style.setProperty('--' + key, value);
+      else root.style.removeProperty('--' + key);
+    }
+  });
+  requestTheme();
+}
+
+syncTheme();
 
 const view = {
   data: null,
@@ -10,6 +51,8 @@ const view = {
   selectedRunId: null,
   selectedRun: null,
   accountsSig: '',
+  showAll: false,
+  adminSource: undefined,
   runsSig: '',
   thresholdShown: null,
   refreshing: false,
@@ -27,9 +70,7 @@ function setText(target, text, cls) {
   target.textContent = text || '';
   target.className = cls || '';
 }
-function fill(target, nodes) {
-  target.replaceChildren(...nodes);
-}
+
 function formatTime(ms) {
   if (!ms) return '—';
   try { return new Date(ms).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); }
@@ -52,7 +93,7 @@ function stateName(value) { return value === 'degraded' ? '降智' : '可调度'
 function statusName(run) {
   if (run.status === 'queued') return '排队中';
   if (run.status === 'running') return '生成中';
-  if (run.status === 'done') return run.reviewedAt ? ('已评分 ' + run.reviewScore) : '待评分';
+  if (run.status === 'done') return run.reviewedAt ? ('已评分 · ' + run.reviewScore + ' 分') : '待评分';
   if (run.status === 'failed') return '失败';
   if (run.status === 'cancelled') return '已取消';
   return run.status;
@@ -60,11 +101,14 @@ function statusName(run) {
 function statusTone(run) {
   if (run.status === 'failed') return 'bad';
   if (run.status === 'cancelled') return 'neutral';
-  if (run.status === 'done') return run.reviewedAt ? 'ok' : 'warn';
-  return 'warn';
+  if (run.status === 'done') return run.reviewedAt ? 'neutral' : 'warn';
+  return 'active';
 }
 
+let noticeTimer;
 function showNotice(text, kind) {
+  clearTimeout(noticeTimer);
+  if (kind === 'info') noticeTimer = setTimeout(() => showNotice(''), 4500);
   const box = $('#notice');
   box.hidden = !text;
   box.className = 'notice' + (kind === 'info' ? ' info' : '');
@@ -93,51 +137,22 @@ async function api(path, body) {
   return data;
 }
 
-function adminSourceText(data) {
-  if (!data.adminConfigured) return '尚未配置 admin gateway key：可以测试和评分，但降智/恢复还不能应用。';
-  if (data.adminSource === 'env') return '管理 key 已配置：来自环境变量 MAGPIE_PELICAN_ADMIN_KEY（优先）。';
-  return '管理 key 已配置：保存在本机插件数据目录（不会回显）。';
+function toggleAdmin(open) {
+  $('#admin-fields').hidden = !open;
+  $('#admin-toggle').setAttribute('aria-expanded', String(open));
 }
 
 function renderHeader() {
   const data = view.data;
-  if (!data) return;
-  const badge = $('#admin-badge');
-  badge.textContent = data.adminConfigured ? '管理 key 已配置' : '未配置管理 key';
-  badge.className = 'pill ' + (data.adminConfigured ? 'ok' : 'warn');
-  $('#account-count').textContent = data.accounts.length + ' 个 ChatGPT 账号';
-  setInline($('#admin-status'), adminSourceText(data), data.adminConfigured ? '' : 'error');
-  const owned = data.accounts.reduce((n, a) => n + (a.gate && a.gate.ownedOff ? 1 : 0), 0);
-  $('#restore-owned').disabled = owned === 0;
-}
-
-function renderAccountChecks() {
-  const box = $('#account-checks');
-  box.replaceChildren();
-  const accounts = view.data ? view.data.accounts : [];
-  if (!accounts.length) {
-    box.append(node('div', 'empty', '没有找到 ChatGPT 系订阅账号（provider 为 codex 或 chatgpt-api，kind=account）。请确认 Magpie 已登录账号，且账号列表里有可用模型。'));
-    return;
-  }
-  for (const account of accounts) {
-    const label = node('label', 'account-check');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = view.selectedPins.has(account.pin);
-    cb.setAttribute('aria-label', '选择账号 ' + account.label);
-    cb.addEventListener('change', () => {
-      if (cb.checked) view.selectedPins.add(account.pin); else view.selectedPins.delete(account.pin);
-      applyPickers();
-    });
-    const text = node('span', 'account-check-text');
-    const name = node('span', 'account-check-name', account.label || account.pin);
-    name.title = account.pin;
-    const sub = node('span', 'account-check-sub', [account.providerName || account.provider, account.user || '', account.on ? '' : '当前 Off', account.models.length ? (account.models.length + ' 个模型') : '无可用模型'].filter(Boolean).join(' · '));
-    sub.title = account.user || '';
-    text.append(name, sub);
-    label.append(cb, text);
-    box.append(label);
-  }
+  $('#account-count').textContent = data.accounts.length;
+  const source = data.adminConfigured ? data.adminSource : null;
+  if (source === view.adminSource) return;
+  view.adminSource = source;
+  setText($('#admin-badge'), data.adminConfigured ? '管理密钥已配置' : '未配置密钥',
+    'pill ' + (data.adminConfigured ? 'ok' : 'warn'));
+  setInline($('#admin-status'), !data.adminConfigured ? '可测试和评分，暂不联动账号开关'
+    : source === 'env' ? '来自环境变量' : '保存在本机');
+  toggleAdmin(!data.adminConfigured);
 }
 
 function buildSelect(select, items, selectedValue, disabled) {
@@ -153,176 +168,179 @@ function buildSelect(select, items, selectedValue, disabled) {
   select.disabled = Boolean(disabled);
 }
 
-let pickersReady = false;
+// Configuration comes first. Keep provider-qualified model IDs distinct even
+// when two providers use the same display name.
 function applyPickers() {
   if (!view.data) return;
   const model = $('#model-select');
   const effort = $('#effort-select');
-  const oldModel = pickersReady ? model.value : '';
-  const oldEffort = pickersReady ? effort.value : '';
-  const picked = [...view.selectedPins].map((pin) => view.data.accounts.find((a) => a.pin === pin)).filter(Boolean);
-  if (!picked.length) {
-    buildSelect(model, [{ value: '', label: '先勾选账号' }], '', true);
-    buildSelect(effort, [{ value: '', label: '选择模型后可用' }], '', true);
-    $('#run-hint').textContent = '账号清单只包含 ChatGPT 系订阅账号（codex / chatgpt-api）。一次测试的账号要共同支持所选模型。';
-    pickersReady = true; updateStartButton(); return;
+  const models = new Map();
+  for (const account of view.data.accounts) {
+    for (const m of account.models) {
+      if (!models.has(m.id)) models.set(m.id, { name: m.name, levels: new Set() });
+      for (const level of m.reasoningLevels) models.get(m.id).levels.add(level);
+    }
   }
-  const maps = picked.map((a) => new Map(a.models.map((m) => [m.id, m])));
-  const common = [...maps[0].keys()].filter((id) => maps.every((m) => m.has(id)));
-  if (!common.length) {
-    buildSelect(model, [{ value: '', label: '没有共同可用模型' }], '', true);
-    buildSelect(effort, [{ value: '', label: '先选择账号组合' }], '', true);
-    $('#run-hint').textContent = '所选账号没有共同可用的模型。请减少账号，换一组再试。';
-    pickersReady = true; updateStartButton(); return;
-  }
-  const modelItems = common.map((id) => {
-    let label = id;
-    for (const m of maps) { const obj = m.get(id); if (obj && obj.name) { label = obj.name + ' · ' + id; break; } }
-    return { value: id, label };
-  });
-  buildSelect(model, modelItems, oldModel, false);
-  const chosen = model.value;
-  let levels = [];
-  const firstLevels = maps[0].get(chosen).reasoningLevels || [];
-  levels = firstLevels.filter((lv) => maps.every((m) => (m.get(chosen).reasoningLevels || []).includes(lv)));
-  const effortItems = [{ value: '', label: '默认（不传）' }].concat(levels.map((lv) => ({ value: lv, label: lv })));
-  buildSelect(effort, effortItems, levels.includes(oldEffort) ? oldEffort : '', false);
-  effort.disabled = levels.length === 0;
-  const count = Number($('#run-count').value);
-  const validCount = Number.isInteger(count) && count >= 1 && count <= 10;
-  $('#run-hint').textContent = validCount
-    ? '将向 ' + picked.length + ' 个账号各发 ' + count + ' 次请求，共 ' + (picked.length * count) + ' 次；模型 ' + chosen + '，思考等级 ' + (effort.value || '默认（不传）') + '。会消耗真实额度。'
-    : '次数必须是 1–10 的整数。';
-  pickersReady = true;
-  updateStartButton();
+  const items = [...models].map(([id, m]) => ({
+    value: id, label: m.name && m.name !== id ? m.name + ' · ' + id : id,
+  }));
+  if (!models.size) items.push({ value: '', label: '暂无可用模型' });
+  buildSelect(model, items, model.value, !models.size);
+  const levels = models.get(model.value)?.levels || new Set();
+  buildSelect(effort, [{ value: '', label: '默认' },
+    ...[...levels].map((level) => ({ value: level, label: level }))], effort.value, !levels.size);
+  renderAccountList();
+}
+
+function mismatch(account) {
+  const id = $('#model-select').value;
+  const model = account.models.find((m) => m.id === id);
+  if (!model) return account.models.length ? '不支持当前模型' : '暂无可用模型';
+  const effort = $('#effort-select').value;
+  return effort && !model.reasoningLevels.includes(effort) ? '不支持当前思考等级' : '';
 }
 
 function updateStartButton() {
-  const button = $('#start-btn');
-  const model = $('#model-select').value;
-  const count = Number($('#run-count').value);
-  const validCount = Number.isInteger(count) && count >= 1 && count <= 10;
-  button.disabled = view.creating || !view.selectedPins.size || !model || !validCount;
+  const count = $('#run-count').valueAsNumber;
+  const selected = view.selectedPins.size;
+  const all = $('#select-all');
+  const off = view.data.accounts.filter((a) => view.selectedPins.has(a.pin) && !a.on).length;
+  const offHint = off ? `（含 ${off} 个已关闭账号）` : '';
+  const available = document.querySelectorAll('#account-list input:enabled').length;
+  all.disabled = !available;
+  all.checked = available > 0 && selected === available;
+  all.indeterminate = selected > 0 && selected < available;
+  const valid = $('#run-count').validity.valid;
+  $('#start-btn').disabled = view.creating || !selected || !valid;
+  $('#run-hint').textContent = !valid ? '每个账号的测试次数须为 1–10 的整数。'
+    : selected ? `已选 ${selected} 个账号${offHint}，共 ${selected * count} 次测试，将消耗真实额度。`
+    : available ? `${available} 个账号匹配当前配置。测试会消耗真实额度。`
+    : '没有匹配的账号，请检查模型和思考等级。';
 }
 
 function gateInfo(account) {
   const g = account.gate || {};
   if (account.state === 'degraded') {
-    if (g.reopened) return { tone: 'warn', text: '降智，但账号被手动重新启用；插件不会自动再关，点「重新应用」才会按降智状态关闭。', action: '重新应用' };
-    if (account.on && g.applyError) return { tone: 'bad', text: '降智，但关闭未生效：' + g.applyError, action: '重试应用' };
-    if (account.on) return { tone: 'bad', text: '降智，尚未关闭官方账号；点「重试应用」或重新保存评分。', action: '重试应用' };
-    if (g.ownedOff) return { tone: '', text: '已退出调度：本插件关闭了该账号的官方 On（owner=本插件）。', action: null };
-    return { tone: '', text: '已退出调度：账号原本就是 Off（非本插件关闭）。', action: null };
+    if (g.reopened) return { tone: 'warn', text: '已被手动重新启用，插件不会自动关闭。', action: '重新应用' };
+    if (account.on) return { tone: 'bad', text: g.applyError || '关闭未生效，账号仍在调度中。', action: '重试应用' };
+    return { text: g.ownedOff ? '已退出调度，由本插件关闭' : '已退出调度，账号原本就已关闭' };
   }
-  if (g.applyError && g.ownedOff) return { tone: 'warn', text: '可调度，但恢复账号未生效：' + g.applyError, action: '重试应用' };
-  if (g.ownedOff && !account.on) return { tone: 'warn', text: '可调度，等待恢复官方账号 On。', action: '重试恢复' };
-  if (g.reopened) return { tone: 'warn', text: '账号当前开启；可调度状态。', action: null };
-  if (!account.on) return { tone: '', text: '可调度；账号当前由你手动关闭，插件不会替你打开。', action: null };
-  return { tone: '', text: '可调度；交给 Magpie 官方调度。', action: null };
+  if (g.ownedOff && !account.on) return { tone: 'warn', text: g.applyError || '等待恢复账号开关', action: '重试恢复' };
+  return { text: account.on ? '由 Magpie 正常调度' : '账号已手动关闭，插件不会自动开启' };
 }
 
 function renderAccountList() {
   const list = $('#account-list');
+  const accounts = view.data.accounts;
   list.replaceChildren();
-  const accounts = view.data ? view.data.accounts : [];
   if (!accounts.length) {
-    list.append(node('div', 'empty', '没有符合条件的 ChatGPT 账号。首版只列出 codex / chatgpt-api 的订阅账号。'));
-    return;
+    list.append(node('div', 'empty', '未找到 ChatGPT 订阅账号，请先在 Magpie 登录 Codex 或 ChatGPT API。'));
   }
   for (const account of accounts) {
-    const wrap = node('div', 'account-item');
-    const top = node('div', 'account-top');
-    const main = node('div');
-    const name = node('div', 'account-name', account.label || account.pin);
-    const sub = node('div', 'account-sub', [account.providerName || account.provider, account.user || account.pin, account.plan || '', account.on ? 'On' : 'Off'].filter(Boolean).join(' · '));
-    main.append(name, sub);
-    const badges = node('div', 'account-badges');
-    const stateBadge = node('span', 'pill ' + (account.state === 'degraded' ? 'bad' : 'ok'), stateName(account.state));
-    const scoreBadge = node('span', 'pill neutral score-chip', account.score === null ? '未评分' : ('评分 ' + account.score));
-    badges.append(stateBadge, scoreBadge);
-    top.append(main, badges);
-    wrap.append(top);
-
-    const bottom = node('div', 'account-bottom');
-    let reasonText = '';
-    if (account.stateReason === 'override') reasonText = '手动覆盖状态';
-    else if (account.stateReason === 'restore') reasonText = '恢复操作';
-    else if (account.stateReason === 'score') reasonText = '按人工评分';
-    if (account.scoreContext) {
-      const c = account.scoreContext;
-      reasonText += (reasonText ? ' · ' : '') + '评分依据 ' + (c.modelName || c.model || '—') + ' / ' + (c.effort || '默认') ;
-    }
-    if (reasonText) bottom.append(node('span', '', reasonText));
-    if (account.note) { const note = node('span', '', '备注：' + account.note); note.title = account.note; bottom.append(note); }
+    const reason = mismatch(account);
+    if (reason) view.selectedPins.delete(account.pin);
+    const wrap = node('article', 'card account-item');
+    const top = node('label', 'account-check');
+    const cb = node('input');
+    cb.type = 'checkbox';
+    cb.value = account.pin;
+    cb.disabled = Boolean(reason);
+    cb.checked = view.selectedPins.has(account.pin);
+    cb.setAttribute('aria-label', '选择账号 ' + account.label);
+    cb.addEventListener('change', () => {
+      if (cb.checked) view.selectedPins.add(account.pin); else view.selectedPins.delete(account.pin);
+      setInline($('#run-feedback'), '');
+      updateStartButton();
+    });
+    const who = node('span', 'identity');
+    const name = node('strong', '', account.label || account.pin);
+    name.title = account.pin;
+    who.append(name, node('span', 'help', account.user || account.pin));
+    const status = node('span', 'pill ' + (account.state === 'degraded' ? 'bad' : 'ok'), stateName(account.state));
+    top.append(cb, who, status);
+    const facts = node('div', 'facts');
+    facts.append(node('span', '', [account.providerName || account.provider, account.plan].filter(Boolean).join(' · ')),
+      node('span', 'switch ' + (account.on ? 'on' : 'off'), account.on ? 'On' : 'Off'),
+      node('strong', 'score', account.score === null ? '未评分' : account.score + ' 分'));
+    wrap.append(top, facts);
+    const source = { override: '手动覆盖', restore: '已恢复', score: '人工评分' }[account.stateReason];
+    const c = account.scoreContext;
+    const context = [source, c && (c.modelName || c.model), c && (c.effort || '默认')].filter(Boolean);
+    if (context.length) wrap.append(node('p', 'help', context.join(' · ')));
+    if (account.note) wrap.append(node('p', 'help note', '备注 ' + account.note));
     const info = gateInfo(account);
-    const gateLine = node('div', 'gate-line' + (info.tone ? ' ' + info.tone : ''));
-    gateLine.append(node('span', '', info.text));
+    const gate = node('div', 'card-foot ' + (info.tone || ''));
+    gate.append(node('span', '', info.text));
     if (info.action) {
-      const btn = node('button', 'mini-btn', info.action);
-      btn.type = 'button';
+      const btn = node('button', 'btn small', info.action);
       btn.addEventListener('click', () => reapplyAccount(account.pin, btn));
-      gateLine.append(btn);
+      gate.append(btn);
     }
-    bottom.append(gateLine);
-    wrap.append(bottom);
+    if (reason) gate.append(node('span', 'mismatch', reason));
+    wrap.append(gate);
     list.append(wrap);
   }
+  updateStartButton();
 }
 
 async function reapplyAccount(pin, button) {
-  if (button) button.disabled = true;
+  button.disabled = true;
   try {
     const result = await api('/api/apply', { accountPin: pin });
     const action = result && result.apply && result.apply.action;
-    if (action === 'off') showNotice('已重试并关闭该账号的官方 On。', 'info');
-    else if (action === 'on') showNotice('已恢复该账号的官方 On。', 'info');
+    if (action === 'off') showNotice('账号已退出调度。', 'info');
+    else if (action === 'on') showNotice('账号已恢复调度。', 'info');
     else if (action === 'failed' || action === 'unknown') showNotice('重试未成功；请看账号状态里的错误信息。');
     else showNotice('没有需要变动的官方账号状态。', 'info');
     await refreshState();
   } catch (error) {
     showNotice(error.message);
-    if (button) button.disabled = false;
-  }
+  } finally { button.disabled = false; }
 }
 
 function renderRuns() {
   const list = $('#runs-list');
+  const runs = view.data.runs;
+  const pending = runs.filter((r) => r.status === 'done' && !r.reviewedAt).length;
+  const active = runs.filter((r) => r.status === 'queued' || r.status === 'running').length;
+  $('#run-total').textContent = runs.length;
+  $('#run-summary').textContent = [active && `${active} 项进行中`, pending && `${pending} 项待评分`].filter(Boolean).join(' · ');
+  const toggle = $('#toggle-runs');
+  const recent = 3;
+  toggle.hidden = runs.length <= recent;
+  toggle.textContent = view.showAll ? '收起' : '展开全部';
+  toggle.setAttribute('aria-expanded', String(view.showAll));
   list.replaceChildren();
-  const runs = view.data ? view.data.runs : [];
   if (!runs.length) {
-    list.append(node('div', 'empty', '还没有测试。选好账号、模型和思考等级后点「开始测试」。'));
+    list.append(node('div', 'empty', '暂无测试结果。在下方选择账号并开始测试，即可在这里查看结果和评分。'));
     return;
   }
-  for (const run of runs) {
-    const item = node('div', 'run-item');
-    const main = node('div', 'run-main');
-    const titleText = (run.accountLabel || run.accountPin) + ' — ' + (run.modelName || run.model) + (run.effort ? ' · ' + run.effort : ' · 默认等级');
-    main.append(node('div', 'run-title', titleText));
+  for (const run of view.showAll ? runs : runs.slice(0, recent)) {
+    const item = node('article', 'card run-item');
+    const top = node('div', 'card-top');
+    top.append(node('h3', '', run.accountLabel || run.accountPin),
+      node('span', 'pill ' + statusTone(run), statusName(run)));
+    const facts = node('div', 'facts');
+    facts.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
+    facts.title = run.model;
     const meta = node('div', 'run-meta');
-    meta.append(node('span', '', formatTime(run.createdAt)));
-    if (run.status === 'running') meta.append(node('span', '', '已接收 ' + run.contentChars + ' 字符'));
-    if (run.durationMs !== null && run.durationMs !== undefined) meta.append(node('span', '', formatDuration(run.durationMs)));
-    if (run.usage) meta.append(node('span', '', usageText(run.usage)));
-    if (run.reviewedAt) meta.append(node('span', '', '评分于 ' + formatTime(Date.parse(run.reviewedAt))));
+    if (run.status === 'running') meta.append(node('span', '', `已接收 ${run.contentChars} 字符`));
+    if (run.durationMs != null) meta.append(node('span', '', formatDuration(run.durationMs)));
+    if (run.usage) {
+      const usage = node('span', '', run.usage.total != null ? run.usage.total + ' tokens' : usageText(run.usage));
+      usage.title = usageText(run.usage);
+      meta.append(usage);
+    }
     if (run.error) meta.append(node('span', 'error-text', run.error));
-    main.append(meta);
-    const side = node('div', 'run-side');
-    side.append(node('span', 'pill ' + statusTone(run), statusName(run)));
-    const actions = node('div', 'run-actions');
-    if (run.status === 'queued' || run.status === 'running') {
-      const cancel = node('button', 'mini-btn', '取消');
-      cancel.type = 'button';
-      cancel.addEventListener('click', () => cancelRun(run.id, cancel));
-      actions.append(cancel);
-    }
-    if (run.status === 'done' || run.status === 'failed' || run.status === 'cancelled') {
-      const open = node('button', 'mini-btn', run.status === 'done' ? '查看 / 评分' : '查看');
-      open.type = 'button';
-      open.addEventListener('click', () => loadRun(run.id, true));
-      actions.append(open);
-    }
-    side.append(actions);
-    item.append(main, side);
+    item.append(top, facts, meta);
+    const foot = node('div', 'card-foot');
+    foot.append(node('span', '', formatTime(run.createdAt)));
+    const busy = run.status === 'queued' || run.status === 'running';
+    const btn = node('button', 'btn small' + (run.status === 'done' ? ' tinted' : ''),
+      busy ? '取消' : run.status === 'done' ? '查看 / 评分' : '查看');
+    btn.addEventListener('click', () => busy ? cancelRun(run.id, btn) : loadRun(run.id));
+    foot.append(btn);
+    item.append(foot);
     list.append(item);
   }
 }
@@ -344,7 +362,7 @@ function renderReviewMetaSection() {
     meta.append(dt, dd);
   };
   add('账号', view.blind ? '匿名账号' : (run.accountLabel || run.accountPin));
-  add('provider', run.provider);
+  add('服务商', run.provider);
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
   add('状态', statusName(run));
@@ -359,13 +377,11 @@ function renderReviewMetaSection() {
 function renderReview() {
   const run = view.selectedRun;
   if (!run) return;
-  const panel = $('#review-panel');
-  panel.hidden = false;
   $('#review-title').textContent = run.status === 'done' ? '鹈鹕测试结果' : (run.status === 'failed' ? '测试失败' : '测试结果');
   $('#review-sub').textContent = run.id + ' · ' + formatTime(run.createdAt);
   renderReviewMetaSection();
   setInline($('#review-status'), run.status === 'done'
-    ? '先看预览与原始回答，再由你打 0–100 分。保存评分会立即换算「可调度 / 降智」，并尝试用官方账号开关应用。'
+    ? '保存评分后将按阈值或指定状态同步账号开关。'
     : run.status === 'failed' ? '测试失败：' + (run.error || '未知错误') + '。失败不改变任何账号评分或状态。'
     : run.status === 'cancelled' ? '测试已取消，不改变任何账号评分或状态。' : '测试尚未完成。',
     run.status === 'failed' ? 'error' : '');
@@ -379,7 +395,7 @@ function renderReview() {
   } else {
     frame.hidden = true;
     frame.srcdoc = '';
-    noPreview.hidden = run.status === 'done' ? false : true;
+    noPreview.hidden = false;
     noPreview.textContent = run.status === 'done' ? '回答中没有提取到完整的 HTML 代码块；请查看原始回答并人工评分。' : '没有可预览的 HTML。';
   }
   $('#review-raw').textContent = run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）');
@@ -397,21 +413,33 @@ function renderReview() {
   }
 }
 
-async function loadRun(id, scroll) {
+async function loadRun(id) {
   try {
     const run = await api('/api/runs/' + encodeURIComponent(id));
     view.selectedRunId = id;
     view.selectedRun = run;
+    const panel = $('#review-panel');
+    panel.hidden = false;
+    panel.showModal();
     renderReview();
-    if (scroll) {
-      const panel = $('#review-panel');
-      try { panel.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch { panel.scrollIntoView(); }
-    }
+    panel.scrollTop = 0;
   } catch (error) { showNotice('无法读取测试结果：' + error.message); }
 }
 
-let thresholdTimer = null;
-let restoreTimer = null;
+function clearReview() {
+  $('#review-panel').hidden = true;
+  // Drop the document and its scripts. Reusing a hidden iframe can leave
+  // the next preview with a zero-sized layout in Chromium.
+  const frame = $('#review-preview');
+  const blank = frame.cloneNode(false);
+  blank.removeAttribute('srcdoc');
+  blank.hidden = true;
+  frame.replaceWith(blank);
+  $('#review-raw').textContent = '';
+  $('#review-panel details').open = false;
+  view.selectedRunId = null;
+  view.selectedRun = null;
+}
 
 function resetArmed(button) {
   if (button.dataset.armed === '1') {
@@ -421,7 +449,7 @@ function resetArmed(button) {
   clearTimeout(button._armTimer);
 }
 
-function arm(button, label, timerKey) {
+function arm(button, label) {
   if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent;
   button.dataset.armed = '1';
   button.textContent = label;
@@ -432,15 +460,16 @@ function arm(button, label, timerKey) {
 async function saveAdminKey() {
   const input = $('#admin-key');
   const key = input.value.trim();
-  if (!key) { setInline($('#admin-status'), '请先粘贴管理 gateway key。', 'error'); input.focus(); return; }
+  if (!key) { showNotice('请先粘贴管理密钥。'); input.focus(); return; }
   const button = $('#admin-save');
   button.disabled = true;
   try {
     await api('/api/admin-key', { key });
     input.value = '';
     await refreshState();
-    showNotice('管理 gateway key 已保存（不回显到页面）。', 'info');
-  } catch (error) { setInline($('#admin-status'), error.message, 'error'); }
+    toggleAdmin(false);
+    showNotice('管理密钥已保存在本机。', 'info');
+  } catch (error) { showNotice(error.message); }
   finally { button.disabled = false; }
 }
 
@@ -450,8 +479,9 @@ async function clearAdminKey() {
   try {
     await api('/api/admin-key', { clear: true });
     await refreshState();
-    showNotice('已清除本插件本地保存的管理 key。若设置了环境变量，它仍然生效。', 'info');
-  } catch (error) { setInline($('#admin-status'), error.message, 'error'); }
+    $('#admin-key').value = '';
+    showNotice('已清除本地密钥，环境变量不受影响。', 'info');
+  } catch (error) { showNotice(error.message); }
   finally { button.disabled = false; }
 }
 
@@ -465,13 +495,12 @@ async function startRun() {
   button.disabled = true;
   setInline($('#run-feedback'), '正在创建测试…', '');
   try {
-    const result = await api('/api/runs', { accounts: [...view.selectedPins], modelId, effort, count });
-    setInline($('#run-feedback'), '已创建 ' + result.runIds.length + ' 个测试，等待排队 / 生成。', 'ok');
-    showNotice('测试已排队。完成后请查看测试记录，手动打开并评分。', 'info');
+    await api('/api/runs', { accounts: [...view.selectedPins], modelId, effort, count });
+    setInline($('#run-feedback'), '');
     await refreshState();
+    $('#results').scrollIntoView({ block: 'nearest' });
   } catch (error) {
     setInline($('#run-feedback'), error.message, 'error');
-    showNotice(error.message);
   } finally {
     view.creating = false;
     updateStartButton();
@@ -500,14 +529,17 @@ async function submitScore(event) {
   try {
     const result = await api('/api/scores', body);
     await refreshState();
-    await loadRun(view.selectedRun.id, false);
+    if (view.selectedRunId !== body.runId) return;
+    const updated = await api('/api/runs/' + encodeURIComponent(body.runId));
+    if (view.selectedRunId !== body.runId) return;
+    view.selectedRun = updated;
+    renderReviewMetaSection();
     let message = '评分已保存。';
     if (result.apply && result.apply.action === 'off') message += ' 官方账号已关闭，退出调度。';
     else if (result.apply && result.apply.action === 'on') message += ' 官方账号已恢复 On，可重新参与调度。';
     else if (result.apply && result.apply.action === 'skip') message += ' 账号被手动开启，未自动关闭；可点「重新应用」。';
     else if (result.apply && (result.apply.action === 'failed' || result.apply.action === 'unknown')) message += ' 调度应用未成功，请看账号状态。';
     setInline($('#score-feedback'), message, result.apply && ['failed', 'unknown'].includes(result.apply.action) ? 'error' : 'ok');
-    showNotice(message, result.apply && ['failed', 'unknown'].includes(result.apply.action) ? 'error' : 'info');
   } catch (error) {
     setInline($('#score-feedback'), error.message, 'error');
     showNotice(error.message);
@@ -515,21 +547,21 @@ async function submitScore(event) {
 }
 
 async function saveThreshold(button) {
-  const n = Number($('#threshold-input').value);
+  const n = $('#threshold-input').valueAsNumber;
   if (!Number.isInteger(n) || n < 0 || n > 100) { setInline($('#threshold-feedback'), '阈值必须是 0–100 的整数。', 'error'); return; }
   if (view.data && n === view.data.threshold) { setInline($('#threshold-feedback'), '阈值没有变化。', ''); return; }
   if (button.dataset.armed !== '1') {
-    arm(button, '再次点击确认重算并应用', 'threshold');
-    setInline($('#threshold-feedback'), '将按新阈值重算「按评分换算」的账号结果并应用官方开关；手动覆盖 / 恢复的账号不变。5 秒内再点一次确认。', '');
+    arm(button, '确认应用');
+    setInline($('#threshold-feedback'), '将按新阈值重算评分并同步账号开关。请在 5 秒内确认。', '');
     return;
   }
   resetArmed(button);
   button.disabled = true;
   try {
     const result = await api('/api/settings', { threshold: n });
-    setInline($('#threshold-feedback'), '阈值已保存；重算了 ' + result.changed + ' 个账号。', 'ok');
+    setInline($('#threshold-feedback'), `阈值已保存，${result.changed} 个账号的调度状态发生变化。`, 'ok');
     await refreshState();
-    $('#threshold-input').value = String(n);
+    $('#threshold-input').value = $('#threshold-range').value = String(n);
     view.thresholdShown = n;
   } catch (error) { setInline($('#threshold-feedback'), error.message, 'error'); }
   finally { button.disabled = false; }
@@ -539,8 +571,8 @@ async function restoreOwned(button) {
   const owned = view.data ? view.data.accounts.filter((a) => a.gate && a.gate.ownedOff).length : 0;
   if (!owned) { setInline($('#restore-feedback'), '没有由本插件关闭的账号。', ''); return; }
   if (button.dataset.armed !== '1') {
-    arm(button, '再点一次确认恢复账号', 'restore');
-    setInline($('#restore-feedback'), '将只恢复本插件 ownedOff 的账号，并把它们设为可调度；你手动关掉的账号不会动。5 秒内再点一次确认。', '');
+    arm(button, '确认恢复账号');
+    setInline($('#restore-feedback'), `将恢复本插件关闭的 ${owned} 个账号并设为可调度。请在 5 秒内确认。`, '');
     return;
   }
   resetArmed(button);
@@ -557,24 +589,25 @@ async function restoreOwned(button) {
 function updateRestoreButton() {
   const owned = view.data ? view.data.accounts.filter((a) => a.gate && a.gate.ownedOff).length : 0;
   const btn = $('#restore-owned');
+  btn.hidden = owned === 0;
   btn.disabled = owned === 0;
+  if (!owned) resetArmed(btn);
 }
 
 async function refreshState() {
   if (view.refreshing) return;
   view.refreshing = true;
+  $('#refresh').disabled = true;
   try {
     const data = await api('/api/state');
     view.data = data;
     view.selectedPins.forEach((pin) => { if (!data.accounts.some((a) => a.pin === pin)) view.selectedPins.delete(pin); });
     if (view.selectedRunId && !data.runs.some((r) => r.id === view.selectedRunId)) {
-      view.selectedRunId = null; view.selectedRun = null; $('#review-panel').hidden = true;
+      $('#review-panel').close();
     }
     const accountsSig = JSON.stringify(data.accounts);
     if (accountsSig !== view.accountsSig) {
       view.accountsSig = accountsSig;
-      renderAccountChecks();
-      renderAccountList();
       applyPickers();
     }
     const runsSig = JSON.stringify(data.runs);
@@ -582,13 +615,14 @@ async function refreshState() {
     renderHeader();
     updateRestoreButton();
     const threshold = $('#threshold-input');
-    if (document.activeElement !== threshold && view.thresholdShown !== data.threshold) {
-      threshold.value = String(data.threshold);
+    if (document.activeElement !== threshold && document.activeElement !== $('#threshold-range') && view.thresholdShown !== data.threshold) {
+      resetArmed($('#threshold-save'));
+      threshold.value = $('#threshold-range').value = String(data.threshold);
       view.thresholdShown = data.threshold;
     }
   } catch (error) {
     showNotice('读取状态失败：' + error.message);
-  } finally { view.refreshing = false; }
+  } finally { view.refreshing = false; $('#refresh').disabled = false; }
 }
 
 function bind() {
@@ -596,9 +630,39 @@ function bind() {
   $('#admin-key').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveAdminKey(); });
   $('#admin-clear').addEventListener('click', clearAdminKey);
   $('#start-btn').addEventListener('click', startRun);
+  $('#refresh').addEventListener('click', async () => {
+    showNotice('');
+    if ($('#threshold-save').dataset.armed !== '1') setInline($('#threshold-feedback'), '');
+    if ($('#restore-owned').dataset.armed !== '1') setInline($('#restore-feedback'), '');
+    await refreshState();
+  });
+  $('#admin-toggle').addEventListener('click', () => toggleAdmin($('#admin-fields').hidden));
+  $('#toggle-runs').addEventListener('click', () => {
+    view.showAll = !view.showAll;
+    renderRuns();
+  });
+  $('#select-all').addEventListener('change', (event) => {
+    view.selectedPins.clear();
+    for (const cb of document.querySelectorAll('#account-list input:enabled')) {
+      cb.checked = event.target.checked;
+      if (cb.checked) view.selectedPins.add(cb.value);
+    }
+    setInline($('#run-feedback'), '');
+    updateStartButton();
+  });
   $('#model-select').addEventListener('change', applyPickers);
-  $('#effort-select').addEventListener('change', applyPickers);
-  $('#run-count').addEventListener('input', applyPickers);
+  $('#effort-select').addEventListener('change', renderAccountList);
+  $('#run-count').addEventListener('input', updateStartButton);
+  const threshold = $('#threshold-input');
+  const range = $('#threshold-range');
+  function editThreshold(event) {
+    resetArmed($('#threshold-save'));
+    setInline($('#threshold-feedback'), '');
+    if (event.target === range) threshold.value = range.value;
+    else if (threshold.validity.valid) range.value = threshold.value;
+  }
+  threshold.addEventListener('input', editThreshold);
+  range.addEventListener('input', editThreshold);
   $('#score-range').addEventListener('input', () => { $('#score-number').value = $('#score-range').value; });
   $('#score-number').addEventListener('input', () => {
     const n = scoreFromInputs();
@@ -606,7 +670,8 @@ function bind() {
   });
   $('#blind-toggle').addEventListener('change', () => { view.blind = $('#blind-toggle').checked; renderReviewMetaSection(); });
   $('#score-form').addEventListener('submit', submitScore);
-  $('#review-close').addEventListener('click', () => { $('#review-panel').hidden = true; view.selectedRunId = null; view.selectedRun = null; });
+  $('#review-close').addEventListener('click', () => $('#review-panel').close());
+  $('#review-panel').addEventListener('close', clearReview);
   $('#threshold-save').addEventListener('click', (event) => saveThreshold(event.currentTarget));
   $('#restore-owned').addEventListener('click', (event) => restoreOwned(event.currentTarget));
 }

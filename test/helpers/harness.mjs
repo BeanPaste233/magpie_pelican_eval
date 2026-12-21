@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { withTestPort } from './ports.mjs';
 import { startFakeGateway, sampleAccounts } from './fake-gateway.mjs';
 import { createEvalService } from '../../lib/service.mjs';
 
@@ -26,7 +27,7 @@ export async function makeHarness(t, { adminKey = 'test-admin-key', accounts, ru
   const env = adminKey ? { MAGPIE_PELICAN_ADMIN_KEY: adminKey } : {};
   const logs = [];
   const svc = await createEvalService({ dataDir, port: 0, gatewayBase: fake.url, env, runTimeoutMs, log: (...a) => logs.push(a.join(' ')) });
-  await svc.listen(0);
+  await withTestPort((port) => svc.listen(port));
   const base = 'http://127.0.0.1:' + svc.port;
   const token = svc.token;
 

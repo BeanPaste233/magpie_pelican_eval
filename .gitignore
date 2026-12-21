@@ -3,3 +3,13 @@ dist/
 .test-tmp/
 *.log
 .DS_Store
+.env
+.env.*
+!.env.example
+secrets.json
+state.json
+plugin-auth.json
+logins.json
+*.pem
+*.key
+*.tgz

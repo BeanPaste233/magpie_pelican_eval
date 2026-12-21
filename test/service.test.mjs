@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { withTestPort } from './helpers/ports.mjs';
 import { createEvalService } from '../lib/service.mjs';
 import { PELICAN_PROMPT, PROMPT_SHA256 } from '../lib/prompt.mjs';
 import { makeHarness, startRunAndWait, waitFor } from './helpers/harness.mjs';
@@ -233,7 +234,7 @@ test('state, scores and ownership survive a service restart', async (t) => {
   await h.svc.close();
 
   const svc2 = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, env: { MAGPIE_PELICAN_ADMIN_KEY: 'test-admin-key' }, log: () => {} });
-  await svc2.listen(0);
+  await withTestPort((port) => svc2.listen(port));
   t.after(async () => { try { await svc2.close(); } catch {} });
   const res = await fetch('http://127.0.0.1:' + svc2.port + '/api/state', { headers: { 'x-pelican-token': svc2.token } });
   assert.equal(res.status, 200);

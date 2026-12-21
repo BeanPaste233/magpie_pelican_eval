@@ -1,26 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import net from 'node:net';
+import { waitFor } from './helpers/harness.mjs';
+import { withTestPort } from './helpers/ports.mjs';
 import path from 'node:path';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { startFakeGateway, sampleAccounts } from './helpers/fake-gateway.mjs';
 
-async function freePort() {
-  return await new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-test('index.mjs server hook starts the page service through MAGPIE_ADDR', async (t) => {
+test('packaged server hook uses MAGPIE_ADDR and applies scores at the threshold boundary', async (t) => {
   const fake = await startFakeGateway({ accounts: sampleAccounts(), adminKey: 'entry-admin' });
   await mkdir(path.join(process.cwd(), '.test-tmp'), { recursive: true });
   const dir = await mkdtemp(path.join(process.cwd(), '.test-tmp', 'entry-'));
-  const port = await freePort();
   const saved = { addr: process.env.MAGPIE_ADDR, conf: process.env.MAGPIE_CONFIG_DIR, xdg: process.env.XDG_CONFIG_HOME, key: process.env.MAGPIE_PELICAN_ADMIN_KEY };
   process.env.MAGPIE_ADDR = '0.0.0.0:' + new URL(fake.url).port; // as in the official Docker compose example
   delete process.env.MAGPIE_CONFIG_DIR;
@@ -42,7 +31,7 @@ test('index.mjs server hook starts the page service through MAGPIE_ADDR', async 
 
   const { default: plugin } = await import('../index.mjs?entry=' + Date.now());
   assert.equal(typeof plugin.server, 'function');
-  await plugin.server({}, { port });
+  const port = await withTestPort((port) => plugin.server({}, { port }));
   const runtime = globalThis[Symbol.for('magpie-pelican-eval.runtime')];
   assert.ok(runtime);
   assert.equal(runtime.dataDir, path.join(dir, 'magpie', 'pelican-eval'));
@@ -53,4 +42,30 @@ test('index.mjs server hook starts the page service through MAGPIE_ADDR', async 
   const state = await res.json();
   assert.deepEqual(state.accounts.map((a) => a.pin), ['codex/acct-a', 'codex/acct-b', 'chatgpt-api/acct-c']);
   assert.equal(state.adminConfigured, false);
+
+  // Exercise the complete server hook as loaded from the release tarball,
+  // with a dedicated key and account belonging only to this test gateway.
+  const post = async (endpoint, body) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/${endpoint}`, {
+      method: 'POST',
+      headers: { 'x-pelican-token': runtime.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    assert.ok(response.ok, result.error);
+    return result;
+  };
+  await post('admin-key', { key: fake.adminKey });
+  const created = await post('runs', { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', count: 1 });
+  const [runId] = created.runIds;
+  await waitFor(async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/runs/${runId}`, { headers: { 'x-pelican-token': runtime.token } });
+    return (await response.json()).status === 'done';
+  });
+  assert.equal((await post('scores', { runId, score: 59 })).apply.action, 'off');
+  assert.equal(fake.account('codex/acct-a').on, false);
+  assert.equal((await post('scores', { runId, score: 60 })).apply.action, 'on');
+  assert.equal(fake.account('codex/acct-a').on, true);
+  assert.deepEqual(fake.adminCalls.map((call) => call.action), ['off', 'on']);
+  assert.equal(fake.account('codex/acct-b').on, true);
 });

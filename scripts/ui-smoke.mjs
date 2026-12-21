@@ -1,27 +1,48 @@
 // Optional local browser smoke test for the page UI. It is not part of the
 // default node:test suite because it needs Chrome and playwright-core.
-// Usage: node scripts/ui-smoke.mjs [chrome.exe path]
+// Usage: node scripts/ui-smoke.mjs [chrome path] [--screenshots]
 import { chromium } from 'playwright-core';
 import http from 'node:http';
-import { mkdir } from 'node:fs/promises';
+import { listenHTTP } from '../test/helpers/ports.mjs';
 import { makeHarness } from '../test/helpers/harness.mjs';
 
-const chrome = process.argv[2] || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const args = process.argv.slice(2);
+const chrome = args.find((arg) => !arg.startsWith('--')) || process.env.CHROME_PATH ||
+  (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : '/usr/bin/google-chrome');
+const screenshots = args.includes('--screenshots');
 const cleanups = [];
 const t = { after: (fn) => cleanups.push(fn) };
 let browser;
 try {
   const h = await makeHarness(t);
   browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
-  const page = await browser.newPage({ viewport: { width: 1320, height: 1100 } });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 890 } });
+  page.setDefaultTimeout(8000);
   const errors = [];
   page.on('pageerror', (error) => errors.push(String(error)));
   page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
   await page.goto(h.base + '/?theme=light', { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => document.querySelectorAll('#account-checks input[type=checkbox]').length === 3);
+  await page.waitForFunction(() => document.querySelectorAll('#account-list input[type=checkbox]').length === 3);
+  const headings = await page.locator('main h2, .threshold-row h3').allTextContents();
+  if (headings.join('/') !== '调度联动/鹈鹕测试配置/评分阈值/测试结果/账号状态') throw new Error('unexpected layout: ' + headings);
+  if (await page.locator('#test-config input[type=checkbox]').count()) throw new Error('account checkboxes in configuration');
+  if (await page.locator('#model-select').isDisabled()) throw new Error('model selection requires an account');
+  if (await page.locator('#admin-fields').isVisible()) throw new Error('configured key field should be collapsed');
+  await page.click('#admin-toggle');
+  await page.locator('#admin-key').waitFor();
+  await page.click('#admin-toggle');
   const badge = await page.locator('#admin-badge').textContent();
   if (!badge.includes('已配置')) throw new Error('admin badge: ' + badge);
 
+  const checks = page.locator('#account-list input');
+  if (await checks.nth(2).isEnabled()) throw new Error('wrong provider allowed');
+  await page.check('#select-all');
+  if (await page.locator('#account-list input:checked').count() !== 2) throw new Error('matching selection failed');
+  await page.selectOption('#effort-select', 'medium');
+  if (await checks.nth(1).isEnabled() || await checks.nth(1).isChecked()) throw new Error('incompatible effort allowed');
+  await page.selectOption('#model-select', 'chatgpt-api/gpt-5.5');
+  if (await checks.first().isChecked() || await checks.nth(2).isDisabled() || await page.isEnabled('#start-btn')) throw new Error('stale selection');
+  await page.selectOption('#model-select', 'codex/gpt-5.5');
   await page.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
   const modelOptions = await page.locator('#model-select option').allTextContents();
   if (!modelOptions.some((x) => x.includes('codex/gpt-5.5'))) throw new Error('model options missing: ' + JSON.stringify(modelOptions));
@@ -45,6 +66,8 @@ try {
   if (h.fake.adminCalls.length !== 1 || h.fake.adminCalls[0].action !== 'off') throw new Error('admin off was not called');
   if (h.fake.account('codex/acct-a').on !== false) throw new Error('fake account should be off');
 
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#review-panel', { state: 'hidden' });
   // Simulate a manual re-enable in Magpie; the page polls every 2 seconds.
   h.fake.setOn('codex/acct-a', true);
   await page.waitForFunction(() => document.querySelector('#account-list')?.textContent.includes('被手动重新启用'), null, { timeout: 8000 });
@@ -52,17 +75,81 @@ try {
   await page.waitForFunction(() => !document.querySelector('#account-list')?.textContent.includes('被手动重新启用'), null, { timeout: 8000 });
   if (h.fake.account('codex/acct-a').on !== false) throw new Error('reapply did not turn acct-a off');
 
-  // Score high through the same review form: it should restore the official On flag.
+  // Open the same result again and restore the official On flag.
+  await page.getByRole('button', { name: '查看 / 评分' }).click();
+  await page.frameLocator('#review-preview').locator('svg circle').waitFor();
+  await page.screenshot({ path: '.test-tmp/ui-dialog.png' });
   await page.fill('#score-number', '90');
-  await page.fill('#score-note', 'UI smoke: good');
+  await page.fill('#score-note', '复测通过');
   await page.click('#score-save');
   await page.waitForFunction(() => document.querySelector('#score-feedback')?.textContent.includes('评分已保存'), null, { timeout: 8000 });
   await page.waitForFunction(() => document.querySelector('#account-list')?.textContent.includes('可调度'), null, { timeout: 8000 });
   if (h.fake.account('codex/acct-a').on !== true) throw new Error('score 90 did not restore account');
   if (h.fake.adminCalls.at(-1).action !== 'on') throw new Error('admin on not called');
 
-  await page.screenshot({ path: 'docs/screenshots/ui-smoke.png', fullPage: true });
+  await page.click('#review-close');
+  await page.waitForSelector('#review-panel', { state: 'hidden' });
+  await page.fill('#threshold-input', '');
+  await page.click('#threshold-save');
+  if (await page.getAttribute('#threshold-save', 'data-armed') === '1') throw new Error('empty threshold accepted');
+  await page.fill('#threshold-input', '65');
+  await page.click('#threshold-save');
+  if ((await h.getState()).threshold !== 60) throw new Error('threshold changed without confirmation');
+  await page.fill('#threshold-input', '70');
+  if (await page.getAttribute('#threshold-save', 'data-armed') === '1') throw new Error('confirmation carried over');
+  if (await page.inputValue('#threshold-range') !== '70') throw new Error('threshold controls out of sync');
+  await page.click('#threshold-save');
+  await page.click('#threshold-save');
+  await page.waitForFunction(() => document.querySelector('#threshold-feedback').textContent.includes('阈值已保存'));
+  if ((await h.getState()).threshold !== 70) throw new Error('threshold not persisted');
+  await page.check('#select-all');
+  await page.click('#start-btn');
+  await page.waitForFunction(() => document.querySelector('#run-summary').textContent === '2 项待评分');
+  if (h.fake.chatCalls.length !== 3) throw new Error('batch did not run on both matched accounts');
+  await page.click('#refresh');
+  await page.waitForSelector('#threshold-feedback', { state: 'hidden' });
+  if (screenshots) await page.screenshot({ path: 'docs/screenshots/ui-smoke.png', fullPage: true });
+  await page.goto(h.base + '/?theme=dark');
+  await page.waitForSelector('.account-item');
+  if (screenshots) {
+    await page.selectOption('#effort-select', 'high');
+    await page.check('#select-all');
+    await page.screenshot({ path: 'docs/screenshots/ui-dark.png', fullPage: true });
+    await page.uncheck('#select-all');
+  }
+  for (const width of [1024, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 860 });
+    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('horizontal overflow at ' + width);
+    if (width === 390) await page.screenshot({ path: '.test-tmp/ui-mobile.png', fullPage: true });
+  }
+  await page.locator('.run-item button').first().click();
+  await page.frameLocator('#review-preview').locator('svg circle').waitFor();
+  if (await page.locator('#review-panel').evaluate((el) => el.scrollWidth > el.clientWidth)) throw new Error('mobile dialog overflow');
+  await page.click('#review-close');
+  await page.check('#select-all');
+  await page.click('#start-btn');
+  await page.click('#toggle-runs');
+  if (await page.locator('.run-item').count() !== 5) throw new Error('history was not expanded');
+  await page.click('#toggle-runs');
+  if (await page.locator('.run-item').count() !== 3) throw new Error('history was not collapsed');
   if (errors.length) throw new Error('browser console errors: ' + errors.join(' | '));
+
+  // A fresh installation has no key, no test history and may have no accounts.
+  const empty = await makeHarness(t, { accounts: [], adminKey: '' });
+  const first = await browser.newPage({ viewport: { width: 320, height: 720 } });
+  await first.emulateMedia({ colorScheme: 'light' });
+  await first.goto(empty.base);
+  await first.locator('html[data-theme=light]').waitFor({ timeout: 3000 });
+  await first.emulateMedia({ colorScheme: 'dark' });
+  await first.locator('html[data-theme=dark]').waitFor({ timeout: 3000 });
+  await first.locator('#admin-key').waitFor({ timeout: 8000 });
+  await first.locator('#admin-fields summary').click();
+  if (await first.isEnabled('#start-btn') || await first.isEnabled('#model-select') || await first.isEnabled('#select-all')) throw new Error('empty state controls active');
+  if (await first.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('key setup overflow');
+  await first.fill('#admin-key', 'test-admin-key');
+  await first.click('#admin-save');
+  await first.locator('#admin-fields').waitFor({ state: 'hidden', timeout: 8000 });
+  await first.close();
 
   // Magpie frames a page-service page in <iframe sandbox="allow-scripts">,
   // giving it an opaque origin (Origin: null) and keeping its CSP. Verify this
@@ -74,13 +161,56 @@ try {
     const iframe = document.createElement('iframe');
     iframe.id = 'sandboxed';
     iframe.setAttribute('sandbox', 'allow-scripts');
+    // The launcher has already navigated to the service. Its URL can have
+    // an older theme than the host by the time the new document is ready.
+    window.hostTheme = { dark: true, tokens: { accent: '#c2b3ff' } };
+    window.addEventListener('message', ({ source, data }) => {
+      if (source !== iframe.contentWindow || data?.magpie !== 1 || data.method !== 'theme') return;
+      source.postMessage({ magpie: 1, id: data.id, result: window.hostTheme }, '*');
+    });
     iframe.src = '/?theme=light';
     document.body.append(iframe);
   });
   const sandbox = parent.frameLocator('#sandboxed');
-  await sandbox.locator('#account-checks input').first().waitFor({ timeout: 8000 });
-  const sandboxAccounts = await sandbox.locator('#account-checks input').count();
+  await sandbox.locator('#account-list input').first().waitFor({ timeout: 8000 });
+  const sandboxAccounts = await sandbox.locator('#account-list input').count();
   if (sandboxAccounts !== 3) throw new Error('sandboxed page account count: ' + sandboxAccounts);
+  const root = sandbox.locator('html');
+  const expectTheme = async (name, accent) => {
+    await sandbox.locator('html[data-theme=' + name + ']').waitFor({ timeout: 3000 });
+    const actual = await root.evaluate((el) => getComputedStyle(el).getPropertyValue('--accent').trim());
+    if (actual !== accent) throw new Error('incorrect theme accent: ' + actual);
+  };
+  const pushTheme = (theme) => parent.evaluate((data) => {
+    window.hostTheme = data;
+    document.querySelector('iframe').contentWindow.postMessage({ magpie: 1, event: 'theme', data }, '*');
+  }, theme);
+  await expectTheme('dark', '#c2b3ff');
+  await sandbox.locator('#select-all').check();
+  await sandbox.locator('#run-count').fill('3');
+  await pushTheme({ dark: false, wall: true, tokens: { accent: '#336699', pane: '#ffffffcc' } });
+  await expectTheme('light', '#336699');
+  if (await sandbox.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)')) throw new Error('host wallpaper hidden');
+  if (!(await sandbox.locator('#select-all').isChecked()) || await sandbox.locator('#run-count').inputValue() !== '3') throw new Error('theme reset configuration');
+  await sandbox.getByRole('button', { name: '查看 / 评分' }).first().click({ timeout: 8000 });
+  await sandbox.frameLocator('#review-preview').locator('svg circle').waitFor({ timeout: 8000 });
+  await sandbox.locator('#score-note').fill('未保存的评分备注');
+  await pushTheme({ dark: true });
+  await expectTheme('dark', '#a5b4fc');
+  if (await sandbox.locator('#score-note').inputValue() !== '未保存的评分备注') throw new Error('theme reset active review');
+  // Only the hosting window may supply themes, never the model preview.
+  await sandbox.frameLocator('#review-preview').locator('body').evaluate(() => {
+    window.parent.postMessage({ magpie: 1, event: 'theme', data: { dark: false } }, '*');
+  });
+  await root.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await expectTheme('dark', '#a5b4fc');
+  await sandbox.locator('#review-close').click({ timeout: 8000 });
+  await parent.evaluate(() => {
+    window.hostTheme = { dark: false };
+    document.querySelector('iframe').contentWindow.postMessage({ magpie: 1, event: 'visibility', data: { visible: true } }, '*');
+  });
+  await expectTheme('light', '#4f46e5');
+  if (await sandbox.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor !== 'rgb(244, 244, 246)')) throw new Error('stale theme after returning');
   await parent.close();
 
   // Simulate the magpie web page.service proxy under a path prefix. Every
@@ -98,18 +228,18 @@ try {
     up.on('error', (error) => { res.writeHead(502); res.end(String(error)); });
     req.pipe(up);
   });
-  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  await listenHTTP(proxy);
   try {
     const sub = await browser.newPage();
     await sub.goto('http://127.0.0.1:' + proxy.address().port + prefix + '/?theme=light');
-    await sub.waitForFunction(() => document.querySelectorAll('#account-checks input').length === 3, null, { timeout: 8000 });
+    await sub.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3, null, { timeout: 8000 });
     const buttonColor = await sub.evaluate(() => getComputedStyle(document.querySelector('#start-btn')).borderRadius);
     if (buttonColor !== '8px') throw new Error('relative CSS under prefix did not load: ' + buttonColor);
     if (badProxyRequests.length) throw new Error('requests escaped prefix: ' + badProxyRequests.join(', '));
     await sub.close();
   } finally { await new Promise((resolve) => proxy.close(resolve)); }
 
-  console.log('UI smoke passed: accounts, model/effort options, run, manual score, off, reapply, restore-on, sandbox-origin page, subpath proxy.');
+  console.log('UI smoke passed: key setup, configuration, matching accounts, batch, history, review, gate, threshold, responsive layout, live themes, sandbox, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

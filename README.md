@@ -1,101 +1,91 @@
-# 鹈鹕测评 · magpie-pelican-eval
+# 鹈鹕测评 · Pelican Eval
 
-Magpie 页面插件：**鹈鹕测试 → 人工评分 → 可调度 / 降智 → 官方账号开关联动**。
+在 Magpie 里用同一道「鹈鹕骑自行车」绘图题对比多个 ChatGPT 订阅账号。查看模型输出、手动打分，再决定是否让 Magpie 根据分数切换账号的调度状态。
 
-首版只做 **ChatGPT 系订阅账号**：Magpie 的 `codex` 和 `chatgpt-api` 账号（`kind: "account"`）。纯 OpenAI API key 的 `openai` 供应商、Claude/Gemini 等其他供应商、`kind: "key"` 的 key 都不在首版范围。
+**Pelican Eval** is a Magpie page plugin for comparing ChatGPT subscriptions. Run the same drawing task on several accounts, inspect the rendered HTML, and score each response. Account routing is optional and requires a local admin key.
 
-![UI smoke run](docs/screenshots/ui-smoke.png)
+| 浅色主题 | 深色主题 |
+| --- | --- |
+| [![浅色主题下的测试配置、结果和账号卡片](docs/screenshots/ui-smoke.png)](docs/screenshots/ui-smoke.png) | [![深色主题下的测试配置、结果和账号卡片](docs/screenshots/ui-dark.png)](docs/screenshots/ui-dark.png) |
 
-> 截图来自模拟网关的浏览器冒烟测试，不是真实账号的输出。
+截图使用模拟网关和示例账号。页面跟随 Magpie 的主题和强调色，切换时保留勾选项和未保存的评分。
 
-## 已实现
-
-- 账号列表通过本机 Magpie 网关 `GET /v1/magpie/accounts?models=full` 读取，只筛出 ChatGPT 系订阅账号。
-- 发起测试前选择：**账号 → 模型 → 思考等级 → 次数（1–10）**。
-  - 模型来自所选账号的 `models`（只把共同可用的模型放进下拉框）。
-  - 思考等级来自模型的 `reasoning_levels`，另有「默认（不传）」；不传不支持的等级。
-  - 请求是 `POST /v1/chat/completions`，带头 `X-Magpie-Account: <pin>`、独立 `X-Magpie-Session`，以及所选的 `reasoning_effort`。
-- 固定的「原版」鹈鹕题面（`pelican-original-v1`，题面 SHA-256 随运行存档），不是糖果题。
-- 流式接收回答、保存原文、从 `html`/`htm` 代码块提取预览；预览放在 `sandbox="allow-scripts"` 的 iframe 中，并加禁止联网的 CSP。
-- **不自动判图**。人工查看预览 / 原始回答后打 0–100 分（可写备注、可覆盖最终状态）。
-- 两种调度状态：`可调度`、`降智`；默认阈值 60。评分保存后：
-  - 降智 → `POST /v1/magpie/admin/login/off`，`{ agent, user, hours: 0 }`，把该账号的官方 On 关掉；
-  - 可调度且是插件当初关的（`ownedOff`）→ `POST /v1/magpie/admin/login/on`；
-  - 每次操作后重读账号清单确认 `on` 真的变了，没变就显示失败。
-- 用户自己关的账号、额度/休息中的账号不碰；自己关的账号，插件不会在你给高分时打开。
-- 你手动重新开启一个「降智」账号时，插件不抢着关；页面给出「重新应用」按钮。
-- 「恢复本插件关闭的账号」只恢复 `ownedOff` 的账号，并把它们设为可调度。
-- 修改阈值会按新阈值重算所有「按评分换算」的账号并应用；手动覆盖 / 恢复的账号不变。
-- 没有 admin key 时仍可测试、评分，但显示「未应用 / 失败」，不会宣称已经退出调度。
+- **适用范围**　Magpie 的 `codex` 和 `chatgpt-api` 订阅账号（`kind: "account"`）。不支持 API key 或其他供应商。
+- **额度**　每个账号每批测试 1–10 次，按队列依次运行，单次超时 10 分钟。真实测试消耗账号额度，排队或生成中均可取消。
+- **人工评审**　分数为 0–100 的整数。插件不自动判图。无管理密钥也可测试、评分和保存记录。
+- **调度影响**　启用联动后，低分可能将账号从整个 Magpie 网关的普通调度中移除。请保留至少一个可用账号。
 
 ## 安装
 
-需要最新版 Magpie（自带 Bun 和页面服务能力）。不需要 Go、不需要构建。
+需要支持 `page.service` 的 Magpie 0.1.7013 或更新版本。使用 Magpie 内置的 Bun 插件宿主，插件无需额外安装运行依赖。
 
-仓库：<https://github.com/BeanPaste233/magpie_pelican_eval>
+### 从 GitHub 安装
 
-```powershell
-git clone https://github.com/BeanPaste233/magpie_pelican_eval.git
-cd magpie_pelican_eval
-npm test                    # Node >= 22，不需要安装任何依赖
-npm run pack:release        # 生成 Docker 用的 dist/magpie-pelican-eval-0.1.0.tgz
+在「插件 → 发现 → 非官方插件 · GitHub」搜索「鹈鹕测评」。若索引尚未刷新，可在运行 Magpie 的机器或容器内执行以下命令。
+
+```sh
+magpie plugin add github:BeanPaste233/magpie_pelican_eval
+magpie plugin list
 ```
 
-在 Magpie 的插件页添加本目录的绝对路径，例如：
+安装后重新加载 Magpie，打开侧栏「鹈鹕测评」。使用本地源码时，也可以将仓库绝对路径传给 `magpie plugin add`。在同一实例中选择一种安装方式，避免两个副本竞争端口。
 
-```powershell
-magpie plugin add "E:\Projects\magpie_candy_eval"
+### Docker / 1Panel 离线安装与更新
+
+1. 在 [GitHub Releases](https://github.com/BeanPaste233/magpie_pelican_eval/releases) 选择发布包与同名 `.sha256` 校验文件。也可在源码目录运行 `npm run pack:release` 自行生成。
+2. 用 1Panel 文件管理将这两个文件上传到宿主机 `/tmp`。先在容器详情确认 `/config` 已挂载持久卷。
+3. 在 **1Panel 宿主机终端** 执行以下命令。将 `C` 改为实际容器名。
+
+```sh
+C=magpie
+PKG=magpie-pelican-eval-0.2.0.tgz
+(cd /tmp && sha256sum -c "$PKG.sha256") &&
+docker exec -i "$C" sh -ec '
+  dir=/config/magpie/plugin-sources/pelican-eval
+  mkdir -p "$dir"
+  tar -xzf - -C "$dir" --strip-components=1
+' < "/tmp/$PKG"
 ```
 
-或者在 Magpie 窗口的插件页加入同一个文件夹，然后打开侧栏的 **鹈鹕测评**。
+首次安装成功解压后，继续在同一个终端注册插件。
 
-使用本机管理 gateway key（只需一次）：
-
-```powershell
-magpie gateway-key add "Pelican Eval Admin"   # 只显示一次 secret
-magpie gateway-key admin <id> local          # 只给本机管理权限，不要设 any
+```sh
+docker exec "$C" magpie plugin add /config/magpie/plugin-sources/pelican-eval
+docker exec "$C" magpie plugin list
 ```
 
-把 secret 粘贴到页面「调度联动」里保存；保存后不会回显。也可以用环境变量 `MAGPIE_PELICAN_ADMIN_KEY`（优先于本地文件）。key 只保存在插件数据目录的 `secrets.json` 中，不进浏览器状态、不进日志、不写 `magpie.options`。
+**更新原目录**时先等正在进行的测试完成，备份插件源码目录和数据卷。校验并覆盖解压后，在 Magpie 里停用再启用该插件，强制刷新 Web 面板。更新不需要重复注册或新建密钥。早期安装包没有校验文件，更新时使用新版配套的两个文件。
 
-### Docker / 1Panel（magpie web 管理面板）
+- 继续使用现有的 Magpie Web 域名访问。插件通过 `window.magpie.service` 使用同源反向代理，支持子路径。**不要映射或公开 3491 端口**。
+- 官方镜像的 `MAGPIE_ADDR=0.0.0.0:3425` 会被转换为容器内的 `127.0.0.1:3425`。插件源码和账号记录分别存放在 `/config/magpie/plugin-sources/pelican-eval/` 和 `/config/magpie/pelican-eval/`。
+- 侧栏没有出现插件时，先检查 `magpie plugin list` 和容器日志。页面提示服务未打开时，确认宿主支持页面服务、没有端口冲突、插件已启用。
 
-本插件已按「Magpie 跑在 Docker，浏览器通过 magpie web 管理面板访问」的方式处理：
+## 调度联动（可选）
 
-- 页面里不要用 `127.0.0.1:3491` 直连；web 管理面板会通过 `magpie.page.service` 把插件服务反向代理成同源相对地址。**不用把 3491 端口映射到宿主机**，更不要把它暴露到公网。
-- 页面资源与 `api/…` 请求都用相对地址，所以通过反向代理的域名/子路径（`/magpie/…`）访问也能工作；页面会自动使用 `window.magpie.service`。
-- 官方镜像里 `XDG_CONFIG_HOME=/config`，因此插件状态落在容器持久卷的 **`/config/magpie/pelican-eval/`**，重建/更新容器后仍在。插件源码放在 `/config` 下也可跨更新保留。
-- `MAGPIE_ADDR=0.0.0.0:3425` 时插件会自行归一化到容器内 `127.0.0.1:3425`；不用改 Compose。
-- 页面 token 在 Magpie web 的登录保护之后，由 Magpie 的页面服务代理拿到的；不要绕过 Magpie 面板直接把服务端口对外。
+只在需要联动时创建专用密钥。以下命令在 **Magpie 所在环境** 执行。使用 1Panel 时，请打开 Magpie 容器的终端。
 
-**把发布包放进容器**（先在宿主机仓库目录执行 `npm run pack:release`；`<container>` 换成 1Panel 里的容器名/ID）：
-
-```powershell
-docker cp .\dist\magpie-pelican-eval-0.1.0.tgz <container>:/config/
-docker exec -it <container> sh -lc "mkdir -p /config/magpie/plugin-sources/pelican-eval && tar -xzf /config/magpie-pelican-eval-0.1.0.tgz -C /config/magpie/plugin-sources/pelican-eval --strip-components=1 && magpie plugin add /config/magpie/plugin-sources/pelican-eval"
+```sh
+magpie gateway-key add "Pelican Eval Admin"
+magpie gateway-key list
 ```
 
-如果不用 Docker CLI，也可以在 1Panel 的「容器 → 终端」里执行后两组命令，或把文件上传到容器卷里相同的目录。装好后刷新 Magpie web，侧栏打开 **鹈鹕测评**。（页面服务第一次使用时才启动。）
+第一条命令只显示一次密钥，保存后勿分享。第二条命令列出 ID，找到刚创建的一行，用实际 ID 替换下方的 `KEY_ID`。
 
-**在容器里创建管理 gateway key**（一次即可；输出里的 secret 只显示一次）：
-
-```powershell
-docker exec -it <container> magpie gateway-key add "Pelican Eval Admin"
-docker exec -it <container> magpie gateway-key admin <id> local
+```sh
+magpie gateway-key admin KEY_ID local
 ```
 
-把 secret 粘到「调度联动」里保存。若你的 1Panel 终端进入的就是容器内，可以直接运行后一行命令（不带 `docker exec` 前缀）。
-
-验证地址：用你平时打开 Magpie web 的域名/反代地址（不是 `127.0.0.1`，也不是 3491）。如果页面首次打开显示「插件服务未能打开」，确认 Magpie 是最新版、容器里插件已添加且宿主进程正在运行，然后刷新或关一下再启用插件。Docker 日志/检查可在 1Panel 容器日志看；插件宿主报错由 Magpie 日志显示。
+在页面顶部的「调度联动」里保存密钥。只授予 `local` 本机权限，不要使用 `any`。环境变量 `MAGPIE_PELICAN_ADMIN_KEY` 优先于本机保存的密钥。清除本地密钥不会撤销环境变量或网关端的密钥。
 
 ## 使用
 
 1. 打开侧栏「鹈鹕测评」。
-2. 在「调度联动」保存本机管理 key（状态显示「管理 key 已配置」）。
-3. 在「发起鹈鹕测试」勾选一个或多个 ChatGPT 账号 → 选择模型 → 选择思考等级 → 设置次数 →「开始测试」。
-4. 等记录变成「待评分」后点「查看 / 评分」，人工看预览和原始回答，填分数与备注并保存。
-5. 「账号状态」会显示可调度/降智、评分、On/Off 和调度闸门是否已生效。失败可点「重试应用」或「重新应用」。
-6. 要停用插件或卸载前，如看到「由本插件关闭」，先在页面点「恢复本插件关闭的账号」。插件停用/卸载**不会自动**把账号打开（安全优先）。
+2. 如需自动同步账号开关，在「调度联动」保存本机管理密钥。配置成功后输入框会收起，点「管理密钥」可重新展开。
+3. 在「鹈鹕测试配置」选择模型、思考等级和每个账号的测试次数。下方的「评分阈值」默认为 60，可拖动滑块或输入数值，点击「保存阈值」后需再次确认才会重算并应用。
+4. 点「前往账号」跳到「账号状态」，勾选一个或多个账号，或使用「全选匹配账号」。核对请求次数后点「开始测试」。测试会消耗真实额度，已关闭的账号也可指定复测。
+5. 「测试结果」默认显示最近三条，点「展开全部」可查看其余记录。卡片显示「待评分」后点「查看 / 评分」，在弹窗里查看预览和原始回答，填写分数与备注并保存。
+6. 账号卡片会显示调度状态、评分和 Magpie 的 On/Off 开关。联动失败时可重试，手动重新开启的账号需点「重新应用」才会再次关闭。
+7. 停用或卸载前，如看到「由本插件关闭」，先点「恢复本插件关闭的账号」。插件停用或卸载后**不会自动**打开这些账号。
 
 ## 调度联动的边界
 
@@ -105,40 +95,38 @@ docker exec -it <container> magpie gateway-key admin <id> local
 - 账号状态是**账号级**的，不按模型分别存状态。评分上下文（模型、思考等级、题面）存在 `scoreContext` 中。
 - 官方若把某模型的所有账号都关掉，官方会返回无可用账号，这是预期结果；页面不会自动把最后一个打开。
 
-## 首版边界 / 未做
+## 工作方式与数据边界
 
-- 只支持 ChatGPT 系订阅账号；未实现 API key 类型的 `keys/off|on`。
-- 没有自动图片评分、AI 裁判或自动降智。
-- 没有定时复测调度；测试是手动发起的。
-- 没有自定义 routing `strategies` 或 `onAccount` 中间件；硬过滤完全由官方账号 On/Off 完成。
-- 没有账号优先级、权重或路由组修改。
-- 测试并发是 1（一个接一个），单次超时 10 分钟；取消是支持的。
-- **还没有在真实 Magpie + 真实 ChatGPT 账号上跑过 POC**：本仓库只在 Node 24、Bun 1.5.0 和模拟网关上测试过，并用 Chrome 做了 UI 冒烟。第一次实机验证请按 docs/pelican-eval-scheduling-final-plan.md 第 9 节做。
+- 固定题面为 `pelican-original-v1`，每次保存题面 SHA-256。请求发送到本机网关 `POST /v1/chat/completions`，通过 `X-Magpie-Account` 固定账号并使用独立会话。
+- 低于阈值时请求 `login/off`，仅在插件曾经关闭该账号时用 `login/on` 恢复。操作后重读账号状态，确认开关已生效。评分与调度结果分开显示，联动失败可以重试。
+- 每个账号保留最近 8 条记录、评分引用的记录和未完成的任务。单条回答最多 256 KiB。模型 HTML 在隔离的 `sandbox="allow-scripts"` 框架中预览，并通过 CSP 限制联网。
+- 本地服务仅监听 `127.0.0.1`，验证 Host、Origin 和随机页面凭证。插件不读取 Magpie 的登录凭据文件。
+- 插件数据目录按顺序取 `$MAGPIE_CONFIG_DIR/pelican-eval`、`$XDG_CONFIG_HOME/magpie/pelican-eval` 或 `~/.config/magpie/pelican-eval`。`state.json` 包含账号标识、回答和评分，`secrets.json` 可能包含明文管理密钥。请限制目录和备份的读取权限，提交问题时不要上传这两个文件。
 
-## 数据与安全
+## 开发与验证
 
-- 数据目录：`$MAGPIE_CONFIG_DIR/pelican-eval`（否则 `$XDG_CONFIG_HOME/magpie/pelican-eval`，否则 `~/.config/magpie/pelican-eval`）。官方 Docker 镜像里就是持久卷的 `/config/magpie/pelican-eval`。
-  - `state.json`：阈值、账号状态/所有权、运行元数据与原文（最新每账号 8 条，评分引用的原文保留；单条回答最多 256 KiB UTF-8；运行中/队列中的条目保留）。
-  - `secrets.json`：本机管理 gateway key（0600 权限，若操作系统支持）。
-- 本地服务只监听 `127.0.0.1`，校验 Host 与 Origin，API 需要每次启动随机生成的页面 token。页面不能直接 fetch 网关，也不读 `plugin-auth.json` 或 `logins.json`。
-- 模型生成的 HTML 只在 sandbox iframe 里预览，带 `connect-src 'none'` CSP；从未在宿主页面上下文执行。
-- 账号列表和 pin 不包含任何 token/key；`state.json` 同样不含管理 key。
+源码测试需要 Node.js 22 或更新版本。默认测试和浏览器测试均使用模拟网关。
 
-## 开发 / 测试
-
-```powershell
-npm test                                   # Node >= 22；全部是模拟网关，不调用真实模型
-node scripts/ui-smoke.mjs                 # 可选：Chrome + playwright-core，UI 冒烟
+```sh
+npm test
+npm run pack:release
 ```
 
-- 默认 `npm test` 不依赖任何第三方包。
-- 可选 UI 冒烟需要 `npm install --no-save playwright-core` 和本机 Chrome；脚本只连接本地的模拟网关。
-- 共 21 项测试（见 `test/`）：题面冻结、预览 CSP、SSE 解析、账号过滤、模型/思考等级、pin 请求、评分触发 Off/On、用户手动 Off 不被打开、手动重开冲突、缺 admin key、restore-owned、阈值重算、重启持久化、token/Origin/Host、取消运行、Magpie server 入口钩子。
-- 主要文件：`index.mjs`（Magpie server 钩子）、`lib/service.mjs`（本地服务与 worker）、`lib/gateway.mjs`（网关/流式）、`lib/store.mjs`（持久化）、`lib/admin.mjs`（官方 login/off|on）、`lib/prompt.mjs`（冻结题面与预览提取）、`ui/`、`page/`。
+浏览器测试需要 Chrome。可用 `CHROME_PATH` 指定浏览器位置，只有 `--screenshots` 会更新文档图片。
 
-## 依据
+```sh
+npm install --no-save --package-lock=false --ignore-scripts playwright-core@1.66.1
+node scripts/ui-smoke.mjs --screenshots
+```
 
-- [最终方案](docs/pelican-eval-scheduling-final-plan.md)
-- 官方 [reference.md](https://github.com/yetone/magpie/blob/452d1c39b2577c1d126a9c7a29b4a9c712ce10aa/docs/reference.md#L3310-L3342)（账号清单 / pin）、[管理 API](https://github.com/yetone/magpie/blob/452d1c39b2577c1d126a9c7a29b4a9c712ce10aa/docs/reference.md#L1379-L1420)、[账号选择](https://github.com/yetone/magpie/blob/452d1c39b2577c1d126a9c7a29b4a9c712ce10aa/docs/reference.md#L2565-L2586)
-- `login/off|on` 处理器：`internal/gui/providers.go` 当前发布版；`admin local` 权限：`magpie gateway-key admin <id> local`
-- 题面来源：[cpa-plugin-codex-candy-eval](https://github.com/haowang02/cpa-plugin-codex-candy-eval/blob/33d580559423cb0f2a6cf35bc2f3e0b1b5863416/internal/plugin/pelican.go)（MIT）
+在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
+
+```sh
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.2.0.tgz
+```
+
+[维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)
+
+## 许可与来源
+
+[MIT](LICENSE)。题面来源于 [cpa-plugin-codex-candy-eval](https://github.com/haowang02/cpa-plugin-codex-candy-eval/blob/33d580559423cb0f2a6cf35bc2f3e0b1b5863416/internal/plugin/pelican.go)（MIT）。
