@@ -400,6 +400,7 @@ test('live routing and reasoning progress appear before the first visible token'
 
 test('concurrency limit runs streams in parallel, expands at runtime and refills freed slots', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   let started = 0;
   let active = 0;
   let maxActive = 0;
@@ -900,4 +901,59 @@ test('rate-limited account gets a compact marker, clean failed run, clears on su
   assert.equal(ticked.ok, true);
   assert.equal(ticked.created, 2);
   assert.equal(ticked.skipped, 0);
+});
+
+test('a queued periodic run is skipped when its account becomes rate-limited before dispatch', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 12, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
+  const heldA = [];
+  t.after(() => { for (const release of heldA.splice(0)) release(); });
+  h.fake.setChatHandler(async (call, res) => {
+    if (call.headers['x-magpie-account'] === 'codex/acct-b') {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' });
+      res.end(JSON.stringify({ error: { message: 'Usage limit RAW_RACE', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.write(': held for timing\n\n');
+    await new Promise((resolve) => heldA.push(resolve));
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  await h.call('/api/runs', { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  await waitFor(() => heldA.length === 1);
+  await h.call('/api/runs', { accounts: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 1, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  clock = saved.schedule.nextRunAt;
+  const ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.created, 2);
+  assert.equal(ticked.skipped, 0);
+  let state = await h.getState();
+  const scheduledA = state.runs.find((r) => r.source === 'schedule' && r.accountPin === 'codex/acct-a');
+  const scheduledB = state.runs.find((r) => r.source === 'schedule' && r.accountPin === 'codex/acct-b');
+  assert.equal(acct(state, 'codex/acct-b').rateLimited, false);
+  await h.call('/api/settings', { concurrency: 2 });
+  state = await waitFor(async () => {
+    const s = await h.getState();
+    const b = s.runs.find((r) => r.accountPin === 'codex/acct-b' && r.source === 'manual');
+    const a = s.runs.find((r) => r.id === scheduledA.id);
+    return b.status === 'failed' && b.failureKind === 'rate_limit' && a.status === 'running' ? s : null;
+  });
+  assert.equal(acct(state, 'codex/acct-b').rateLimited, true);
+  assert.equal(h.fake.chatCalls.length, 3);
+  heldA.shift()();
+  state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.find((r) => r.id === scheduledB.id).status === 'cancelled' ? s : null;
+  });
+  const skipped = state.runs.find((r) => r.id === scheduledB.id);
+  assert.equal(skipped.failureKind, 'rate_limit');
+  assert.equal(skipped.error, '账号当前标记为限额，周期任务已跳过');
+  assert.equal(skipped.reviewScore, null);
+  assert.equal(skipped.contentChars, 0);
+  assert.equal(h.fake.chatCalls.length, 3);
+  assert.equal(JSON.stringify(state).includes('RAW_RACE'), false);
+  heldA.shift()();
+  await waitFor(async () => (await h.getState()).runs.every((r) => ['done', 'failed', 'cancelled'].includes(r.status)));
+  assert.equal(h.fake.chatCalls.length, 3);
 });

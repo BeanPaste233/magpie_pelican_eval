@@ -25,15 +25,15 @@ magpie plugin add github:BeanPaste233/magpie_pelican_eval
 确认 `main` 上的检查通过后，在目标提交上创建与包版本匹配的标签。以下命令会触发公开发布。
 
 ```sh
-git tag -a v0.5.0 -m "鹈鹕测评 v0.5.0"
-git push origin refs/tags/v0.5.0
+git tag -a v0.5.1 -m "鹈鹕测评 v0.5.1"
+git push origin refs/tags/v0.5.1
 ```
 
 [发布工作流](../.github/workflows/release.yml) 完成测试、打包和 Docker 检查后，创建 GitHub Release 并附上压缩包与 SHA-256 校验文件。默认情况下 `npm` 任务显示为 `Skipped`，无需处理。
 
 ## 验证结果
 
-- 在 Releases 下载压缩包和校验文件，在同一目录运行 `sha256sum -c magpie-pelican-eval-0.5.0.tgz.sha256`。
+- 在 Releases 下载压缩包和校验文件，在同一目录运行 `sha256sum -c magpie-pelican-eval-0.5.1.tgz.sha256`。
 - 在 Magpie 的「插件 → 发现」搜索「鹈鹕测评」，核对版本、图标和简介。安装后核对侧栏、深浅主题和页面代理。
 - Docker 回归使用隔离容器与模拟网关。实机验收请在独立测试环境按[验收清单](pelican-eval-scheduling-final-plan.md#9-poc-验收清单上线前必须跑)确认，使用可恢复的测试账号并核对额度。
 

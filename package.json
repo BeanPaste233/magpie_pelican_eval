@@ -1,6 +1,6 @@
 {
   "name": "magpie-pelican-eval",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "鹈鹕测评 · Compare ChatGPT subscription accounts in Magpie with manual or scheduled pelican drawing tests, automatic duration scores, manual review and optional account routing controls.",
   "main": "./index.mjs",

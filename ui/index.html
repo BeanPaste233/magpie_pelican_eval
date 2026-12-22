@@ -90,7 +90,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <span id="schedule-next" class="help"></span>
       </div>
     </div>
-    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，完成后与手动测试一样按时间门限自动评分并尝试联动调度，仍可人工复评。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。支持 1 分钟至 365 天，可按分钟、小时或天设置。</p>
+    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，完成后与手动测试一样按时间门限自动评分并尝试联动调度，仍可人工复评。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。支持 1 分钟至 365 天，可按分钟、小时或天设置。已标记限额的账号会在周期启动及排队任务出站前自动跳过，手动复测成功后才会重新纳入。</p>
     <div class="schedule-controls">
       <label class="check-line schedule-enabled"><input type="checkbox" id="schedule-enabled">启用周期测试</label>
       <label class="field"><span>测试周期（每隔）</span><div class="interval-controls"><input id="schedule-interval" type="number" min="1" max="8760" step="1" value="12" inputmode="numeric" title="测试周期支持 1 分钟至 365 天"><select id="schedule-unit" aria-label="周期单位"><option value="minutes">分钟</option><option value="hours" selected>小时</option><option value="days">天</option></select></div></label>
