@@ -7,6 +7,7 @@ import { normaliseState } from '../lib/store.mjs';
 import { makeHarness, startRunAndWait, waitFor } from './helpers/harness.mjs';
 
 function acct(state, pin) { return state.accounts.find((a) => a.pin === pin); }
+async function allowFastTimer(h) { return h.call('/api/settings', { minSeconds: 0, maxSeconds: 86400 }); }
 
 test('state exposes only ChatGPT subscription accounts and their model/level metadata', async (t) => {
   const h = await makeHarness(t);
@@ -26,6 +27,7 @@ test('state exposes only ChatGPT subscription accounts and their model/level met
 
 test('run request pins the account and uses the chosen model, reasoning effort and frozen prompt', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
 
   let bad = await h.request('/api/runs', { accounts: ['codex/acct-b'], modelId: 'codex/gpt-6.1-sol', effort: null, count: 1 });
   assert.equal(bad.status, 400);
@@ -69,9 +71,14 @@ test('run request pins the account and uses the chosen model, reasoning effort a
   assert.equal(h.fake.chatCalls[1].headers['x-magpie-account'], 'codex/acct-b');
 });
 
-test('manual score switches the official On/Off gate; a high score restores only what the plugin owns', async (t) => {
+test('automatic pass gives default 60 and restores owned accounts; manual scores can override', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   const first = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'high', count: 1 });
+  assert.equal(first.runs[0].reviewScore, 60);
+  assert.equal(first.runs[0].reviewSource, 'timing');
+  assert.equal(first.runs[0].reviewState, 'schedulable');
+  assert.equal(h.fake.adminCalls.length, 0);
   let scored = await h.call('/api/scores', { runId: first.runs[0].id, score: 30, note: '构图差' });
   assert.deepEqual(scored.apply, { action: 'off' });
   assert.equal(h.fake.adminCalls.length, 1);
@@ -89,13 +96,19 @@ test('manual score switches the official On/Off gate; a high score restores only
   const runMeta = state.runs.find((r) => r.id === first.runs[0].id);
   assert.equal(runMeta.reviewedAt.length > 0, true);
   assert.equal(runMeta.reviewScore, 30);
+  assert.equal(runMeta.reviewSource, 'manual');
 
   const second = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'low', count: 1 });
   assert.equal(second.runs[0].status, 'done');
-  scored = await h.call('/api/scores', { runId: second.runs[0].id, score: 90, note: '恢复了' });
-  assert.deepEqual(scored.apply, { action: 'on' });
+  assert.equal(second.runs[0].reviewScore, 60);
+  assert.equal(second.runs[0].reviewSource, 'timing');
+  // The passing timing score restores only what this plugin had turned off.
+  assert.equal(h.fake.adminCalls.length, 2);
   assert.equal(h.fake.adminCalls.at(-1).action, 'on');
   assert.deepEqual(h.fake.adminCalls.at(-1).body, { agent: 'codex', user: 'a@example.com' });
+  scored = await h.call('/api/scores', { runId: second.runs[0].id, score: 90, note: '恢复了' });
+  assert.deepEqual(scored.apply, { action: 'none' });
+  assert.equal(h.fake.adminCalls.at(-1).action, 'on');
   state = await h.getState();
   a = acct(state, 'codex/acct-a');
   assert.equal(a.state, 'schedulable');
@@ -106,6 +119,7 @@ test('manual score switches the official On/Off gate; a high score restores only
 
 test('an account the user had Off is never turned On by the scoring plugin', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   h.fake.setOn('codex/acct-b', false);
   await h.getState();
   const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
@@ -128,6 +142,7 @@ test('an account the user had Off is never turned On by the scoring plugin', asy
 
 test('manually re-enabling a degraded account is not fought; the explicit reapply button works', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   await h.call('/api/scores', { runId: runs[0].id, score: 30 });
   assert.equal(h.fake.adminCalls.length, 1);
@@ -157,6 +172,7 @@ test('manually re-enabling a degraded account is not fought; the explicit reappl
 
 test('without an admin key the score is kept as pending, and adding a key then applying works', async (t) => {
   const h = await makeHarness(t, { adminKey: null });
+  await allowFastTimer(h);
   const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'high', count: 1 });
   const scored = await h.call('/api/scores', { runId: runs[0].id, score: 10 });
   assert.equal(scored.apply.action, 'failed');
@@ -185,6 +201,7 @@ test('without an admin key the score is kept as pending, and adding a key then a
 
 test('restore-owned only restores what the plugin switched off and marks it schedulable', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   await h.call('/api/scores', { runId: runs[0].id, score: 25 });
   assert.equal(h.fake.account('codex/acct-a').on, false);
@@ -206,6 +223,7 @@ test('restore-owned only restores what the plugin switched off and marks it sche
 
 test('changing the threshold recalculates score-based states and applies them', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   await h.call('/api/scores', { runId: runs[0].id, score: 70 });
   let state = await h.getState();
@@ -230,6 +248,7 @@ test('changing the threshold recalculates score-based states and applies them', 
 
 test('state, scores and ownership survive a service restart', async (t) => {
   const h = await makeHarness(t);
+  await allowFastTimer(h);
   const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   await h.call('/api/scores', { runId: runs[0].id, score: 30 });
   await h.svc.close();
@@ -434,27 +453,34 @@ test('concurrency limit runs streams in parallel, expands at runtime and refills
   assert.equal(state.runs.filter((r) => r.status === 'done').length, 4);
 });
 
-test('test settings validate timing tolerance and survive restart without changing accounts', async (t) => {
+test('test settings validate explicit min/max timing limits and survive restart without changing accounts', async (t) => {
   const h = await makeHarness(t);
   let state = await h.getState();
-  assert.equal(state.expectedSeconds, 90);
-  assert.equal(state.toleranceSeconds, 30);
-  const updated = await h.call('/api/settings', { expectedSeconds: 120, toleranceSeconds: 45 });
-  assert.equal(updated.expectedSeconds, 120);
-  assert.equal(updated.toleranceSeconds, 45);
+  assert.equal(state.minSeconds, 60);
+  assert.equal(state.maxSeconds, 120);
+  assert.equal(Object.hasOwn(state, 'expectedSeconds'), false);
+  assert.equal(Object.hasOwn(state, 'toleranceSeconds'), false);
+  const updated = await h.call('/api/settings', { minSeconds: 30, maxSeconds: 240 });
+  assert.equal(updated.minSeconds, 30);
+  assert.equal(updated.maxSeconds, 240);
   state = await h.getState();
-  assert.equal(state.expectedSeconds, 120);
-  assert.equal(state.toleranceSeconds, 45);
+  assert.equal(state.minSeconds, 30);
+  assert.equal(state.maxSeconds, 240);
   assert.equal(h.fake.adminCalls.length, 0);
-  for (const invalid of [0, 3601, 1.5, '90', null]) {
-    const bad = await h.request('/api/settings', { expectedSeconds: invalid });
+  for (const invalid of [-1, 86401, 1.5, '90', null]) {
+    const bad = await h.request('/api/settings', { minSeconds: invalid });
     assert.equal(bad.status, 400);
   }
-  for (const invalid of [-1, 3601, 1.5, '30', null]) {
-    const bad = await h.request('/api/settings', { toleranceSeconds: invalid });
+  for (const invalid of [0, 86401, 1.5, '30', null]) {
+    const bad = await h.request('/api/settings', { maxSeconds: invalid });
     assert.equal(bad.status, 400);
   }
-  await h.call('/api/settings', { concurrency: 4, expectedSeconds: 105, toleranceSeconds: 15 });
+  const reversed = await h.request('/api/settings', { minSeconds: 200, maxSeconds: 100 });
+  assert.equal(reversed.status, 400);
+  state = await h.getState();
+  assert.equal(state.minSeconds, 30);
+  assert.equal(state.maxSeconds, 240);
+  await h.call('/api/settings', { concurrency: 4, minSeconds: 0, maxSeconds: 86400 });
   await h.svc.close();
   const svc2 = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, env: {}, log: () => {} });
   await withTestPort((port) => svc2.listen(port));
@@ -463,14 +489,16 @@ test('test settings validate timing tolerance and survive restart without changi
   assert.equal(res.status, 200);
   state = await res.json();
   assert.equal(state.concurrency, 4);
-  assert.equal(state.expectedSeconds, 105);
-  assert.equal(state.toleranceSeconds, 15);
+  assert.equal(state.minSeconds, 0);
+  assert.equal(state.maxSeconds, 86400);
   assert.equal(state.adminConfigured, false);
 });
 
-test('periodic tests are opt-in, save a snapshot, wait until due and never auto score', async (t) => {
+
+test('periodic tests are opt-in, save a snapshot, wait until due and apply normal timing scores', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 3, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
   let state = await h.getState();
   assert.equal(state.schedule.enabled, false);
   assert.equal(state.schedule.intervalMinutes, 720);
@@ -521,16 +549,14 @@ test('periodic tests are opt-in, save a snapshot, wait until due and never auto 
       assert.equal(run.model, 'codex/gpt-5.5');
       assert.equal(run.effort, 'high');
       assert.equal(run.source, 'schedule');
-      assert.equal(run.reviewedAt, null);
-      assert.equal(run.reviewScore, null);
     }
   }
   state = await waitFor(async () => {
     const snapshot = await h.getState();
     return snapshot.runs.length === 4 && snapshot.runs.every((r) => r.status === 'done') ? snapshot : null;
   });
-  assert.ok(state.runs.every((r) => r.reviewedAt === null && r.reviewScore === null && r.reviewState === null));
-  assert.ok(state.accounts.every((a) => a.on === true && a.state === 'schedulable' && a.score === null));
+  assert.ok(state.runs.every((r) => r.reviewSource === 'timing' && r.reviewScore === 60 && r.reviewState === 'schedulable' && r.reviewedAt));
+  assert.ok(state.accounts.filter((a) => valid.targets.includes(a.pin)).every((a) => a.on === true && a.state === 'schedulable' && a.score === 60));
   assert.equal(h.fake.adminCalls.length, 0);
   clock = state.schedule.nextRunAt;
   ticked = await h.svc.tickSchedule();
@@ -545,6 +571,7 @@ test('periodic tests are opt-in, save a snapshot, wait until due and never auto 
 test('periodic cycles skip while the previous cycle is active, and stopping cancels only scheduled work', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 4, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
   const releases = [];
   let active = 0;
   let maxActive = 0;
@@ -604,6 +631,7 @@ test('periodic cycles skip while the previous cycle is active, and stopping canc
 test('periodic failures wait for the next interval, skip missing accounts and resume after recovery', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 5, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
   const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 360, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   const second = h.fake.accounts.findIndex((a) => a.pin === 'codex/acct-b');
   const removedB = h.fake.accounts.splice(second, 1)[0];
@@ -649,6 +677,7 @@ test('periodic failures wait for the next interval, skip missing accounts and re
 test('a due periodic test recovers after restart and runs once for missed intervals', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 6, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
   const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 360, targets: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'low', count: 1 });
   const sixHours = 6 * 60 * 60 * 1000;
   assert.equal(saved.schedule.nextRunAt, clock + sixHours);
@@ -677,12 +706,14 @@ test('a due periodic test recovers after restart and runs once for missed interv
   state = await readState();
   assert.equal(state.runs.length, 1);
   assert.equal(state.runs[0].status, 'done');
-  assert.equal(state.runs[0].reviewScore, null);
+  assert.equal(state.runs[0].reviewSource, 'timing');
+  assert.equal(state.runs[0].reviewScore, 60);
 });
 
 test('background sweep automatically launches a due periodic cycle without a manual click', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 8, 0, 0);
   const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 20 });
+  await allowFastTimer(h);
   const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 1, targets: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   assert.equal(saved.schedule.intervalMinutes, 1);
   assert.equal(saved.schedule.nextRunAt, clock + 60 * 1000);
@@ -694,7 +725,8 @@ test('background sweep automatically launches a due periodic cycle without a man
   });
   assert.equal(state.runs[0].source, 'schedule');
   assert.equal(state.runs[0].accountPin, 'codex/acct-b');
-  assert.equal(state.runs[0].reviewScore, null);
+  assert.equal(state.runs[0].reviewSource, 'timing');
+  assert.equal(state.runs[0].reviewScore, 60);
   assert.equal(state.schedule.lastCycleId, 1);
   assert.equal(state.schedule.lastRunAt, clock);
 });
@@ -709,4 +741,163 @@ test('saved hour schedules migrate to minutes without changing their timing', ()
   assert.equal(oneMinute.schedule.enabled, true);
   const defaults = normaliseState({});
   assert.equal(defaults.schedule.intervalMinutes, 720);
+  assert.equal(defaults.settings.minSeconds, 60);
+  assert.equal(defaults.settings.maxSeconds, 120);
+  const legacy = normaliseState({ settings: { expectedSeconds: 90, toleranceSeconds: 30 } });
+  assert.equal(legacy.settings.minSeconds, 60);
+  assert.equal(legacy.settings.maxSeconds, 120);
+  assert.equal(Object.hasOwn(legacy.settings, 'expectedSeconds'), false);
+  assert.equal(Object.hasOwn(legacy.settings, 'toleranceSeconds'), false);
+  const legacyZeroMin = normaliseState({ settings: { expectedSeconds: 30, toleranceSeconds: 30 } });
+  assert.equal(legacyZeroMin.settings.minSeconds, 0);
+  assert.equal(legacyZeroMin.settings.maxSeconds, 60);
+  const explicit = normaliseState({ settings: { minSeconds: 45, maxSeconds: 300, expectedSeconds: 90, toleranceSeconds: 30 } });
+  assert.equal(explicit.settings.minSeconds, 45);
+  assert.equal(explicit.settings.maxSeconds, 300);
+  const invalid = normaliseState({ settings: { minSeconds: 200, maxSeconds: 100 } });
+  assert.equal(invalid.settings.minSeconds, 60);
+  assert.equal(invalid.settings.maxSeconds, 120);
+});
+
+test('fast completed run automatically gets zero, degrades and stops scheduling; manual re-score can restore it', async (t) => {
+  const h = await makeHarness(t);
+  const { runs } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  const run = runs[0];
+  assert.equal(run.status, 'done');
+  assert.ok(run.durationMs < 60000);
+  assert.equal(run.reviewScore, 0);
+  assert.equal(run.reviewState, 'degraded');
+  assert.equal(run.reviewSource, 'timing');
+  assert.equal(run.reviewReason.includes('低于最短合格时间 60 秒'), true);
+  assert.ok(run.reviewedAt);
+  let state = await h.getState();
+  let a = acct(state, 'codex/acct-a');
+  assert.equal(a.score, 0);
+  assert.equal(a.state, 'degraded');
+  assert.equal(a.stateReason, 'timing');
+  assert.equal(a.on, false);
+  assert.equal(a.gate.ownedOff, true);
+  assert.equal(a.note.includes('自动评 0 分'), true);
+  assert.equal(h.fake.adminCalls.length, 1);
+  assert.equal(h.fake.adminCalls[0].action, 'off');
+  assert.deepEqual(h.fake.adminCalls[0].body, { agent: 'codex', user: 'a@example.com', hours: 0 });
+  // A failed time gate remains degraded even at a zero score threshold.
+  const threshold = await h.call('/api/settings', { threshold: 0 });
+  assert.equal(threshold.changed, 0);
+  state = await h.getState();
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.state, 'degraded');
+  assert.equal(a.on, false);
+  await h.call('/api/settings', { threshold: 60 });
+  const rescored = await h.call('/api/scores', { runId: run.id, score: 85, note: '人工复评通过' });
+  assert.deepEqual(rescored.apply, { action: 'on' });
+  state = await h.getState();
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.score, 85);
+  assert.equal(a.state, 'schedulable');
+  assert.equal(a.stateReason, 'score');
+  assert.equal(a.on, true);
+  assert.equal(a.gate.ownedOff, false);
+  assert.equal(a.note, '人工复评通过');
+  const reviewed = state.runs.find((r) => r.id === run.id);
+  assert.equal(reviewed.reviewScore, 85);
+  assert.equal(reviewed.reviewSource, 'manual');
+  assert.equal(reviewed.reviewReason, '人工复评通过');
+  assert.equal(h.fake.adminCalls.at(-1).action, 'on');
+});
+
+test('time gate includes both boundaries; passing answers get 60 and just-outside answers get 0', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 9, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await h.call('/api/settings', { minSeconds: 60, maxSeconds: 120 });
+  const durations = [60000, 120000, 59999, 120001];
+  h.fake.setChatHandler(async (call, res) => {
+    clock += durations.shift();
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': call.body.model.split('/')[0] });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  const atA1 = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  assert.equal(atA1.runs[0].durationMs, 60000);
+  assert.equal(atA1.runs[0].reviewScore, 60);
+  assert.equal(atA1.runs[0].reviewState, 'schedulable');
+  const atA2 = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  assert.equal(atA2.runs[0].durationMs, 120000);
+  assert.equal(atA2.runs[0].reviewScore, 60);
+  assert.equal(atA2.runs[0].reviewState, 'schedulable');
+  const fast = await startRunAndWait(h, { accounts: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  assert.equal(fast.runs[0].durationMs, 59999);
+  assert.equal(fast.runs[0].reviewScore, 0);
+  assert.equal(fast.runs[0].reviewState, 'degraded');
+  assert.match(fast.runs[0].reviewReason, /低于最短合格时间 60 秒/);
+  const slow = await startRunAndWait(h, { accounts: ['chatgpt-api/acct-c'], modelId: 'chatgpt-api/gpt-5.5', effort: null, count: 1 });
+  assert.equal(slow.runs[0].durationMs, 120001);
+  assert.equal(slow.runs[0].reviewScore, 0);
+  assert.equal(slow.runs[0].reviewState, 'degraded');
+  assert.match(slow.runs[0].reviewReason, /超过最长合格时间 120 秒/);
+  const state = await h.getState();
+  assert.equal(acct(state, 'codex/acct-a').score, 60);
+  assert.equal(acct(state, 'codex/acct-a').state, 'schedulable');
+  assert.equal(acct(state, 'codex/acct-b').on, false);
+  assert.equal(acct(state, 'chatgpt-api/acct-c').on, false);
+  assert.deepEqual(h.fake.adminCalls.map((c) => c.action), ['off', 'off']);
+});
+
+test('rate-limited account gets a compact marker, clean failed run, clears on success and is skipped by periodic tests', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
+  const raw = 'RAW_UPSTREAM_SECRET_BODY';
+  h.fake.setChatHandler(async (call, res) => {
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' });
+    res.end(JSON.stringify({ error: { message: 'Usage limit reached ' + raw, type: 'rate_limit_exceeded', code: 'usage_limit_reached', debug: { raw } } }));
+  });
+  const first = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  const failed = first.runs[0];
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.failureKind, 'rate_limit');
+  assert.equal(failed.error, '账号触发限额，本次未完成测试');
+  assert.equal(failed.reviewScore, null);
+  assert.equal(failed.reviewedAt, null);
+  let state = await h.getState();
+  assert.equal(JSON.stringify(state).includes(raw), false);
+  assert.equal(JSON.stringify(failed).includes(raw), false);
+  let a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, true);
+  assert.equal(a.rateLimitAt, clock);
+  assert.equal(a.state, 'schedulable');
+  assert.equal(a.score, null);
+  assert.equal(a.on, true);
+  assert.equal(h.fake.adminCalls.length, 0);
+  const full = await h.call('/api/runs/' + failed.id);
+  assert.equal(full.content, null);
+  assert.equal(JSON.stringify(full).includes(raw), false);
+  h.fake.setChatHandler(null);
+  const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 1, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  clock = saved.schedule.nextRunAt;
+  let ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, true);
+  assert.equal(ticked.created, 1);
+  assert.equal(ticked.skipped, 1);
+  await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.length === 2 && s.runs.every((r) => r.status === 'done' || r.status === 'failed') ? s : null;
+  });
+  state = await h.getState();
+  assert.match(state.schedule.lastError, /限额/);
+  assert.equal(state.runs.find((r) => r.accountPin === 'codex/acct-b').reviewScore, 60);
+  assert.equal(acct(state, 'codex/acct-a').rateLimited, true);
+  assert.equal(h.fake.adminCalls.length, 0);
+  clock += 1000;
+  const retest = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  assert.equal(retest.runs[0].status, 'done');
+  assert.equal(retest.runs[0].reviewScore, 60);
+  state = await h.getState();
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, false);
+  assert.equal(a.rateLimitAt, null);
+  clock = Math.max(clock, state.schedule.nextRunAt);
+  ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, true);
+  assert.equal(ticked.created, 2);
+  assert.equal(ticked.skipped, 0);
 });

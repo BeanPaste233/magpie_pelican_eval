@@ -141,6 +141,7 @@ input[type="checkbox"] { width: 15px; height: 15px; flex: none; }
 .identity { display: flex; flex-direction: column; min-width: 0; gap: 2px; flex: 1; }
 .identity > * { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .score { color: var(--fg); margin-left: auto; }
+.account-badges { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; align-items: center; flex: none; }
 .mismatch { color: var(--muted); background: var(--pill); border-radius: 5px; padding: 1px 6px; font-size: 11.5px; }
 .note { white-space: pre-wrap; max-height: 6em; overflow: auto; }
 

@@ -93,6 +93,7 @@ function usageText(usage) {
 }
 function stateName(value) { return value === 'degraded' ? '降智' : '可调度'; }
 function statusName(run) {
+  if (run.failureKind === 'rate_limit') return '限额';
   if (run.status === 'queued') return '排队中';
   if (run.status === 'running') return '生成中';
   if (run.status === 'done') return run.reviewedAt ? ('已评分 · ' + run.reviewScore + ' 分') : '待评分';
@@ -101,6 +102,7 @@ function statusName(run) {
   return run.status;
 }
 function statusTone(run) {
+  if (run.failureKind === 'rate_limit') return 'warn';
   if (run.status === 'failed') return 'bad';
   if (run.status === 'cancelled') return 'neutral';
   if (run.status === 'done') return run.reviewedAt ? 'neutral' : 'warn';
@@ -259,14 +261,20 @@ function renderAccountList() {
     const name = node('strong', '', account.label || account.pin);
     name.title = account.pin;
     who.append(name, node('span', 'help', account.user || account.pin));
-    const status = node('span', 'pill ' + (account.state === 'degraded' ? 'bad' : 'ok'), stateName(account.state));
-    top.append(cb, who, status);
+    const badges = node('span', 'account-badges');
+    badges.append(node('span', 'pill ' + (account.state === 'degraded' ? 'bad' : 'ok'), stateName(account.state)));
+    if (account.rateLimited) {
+      const limitBadge = node('span', 'pill warn', '限额');
+      limitBadge.title = `最近触发限额：${formatTime(account.rateLimitAt)}。不会自动关闭账号；手动测试成功后清除标记。`;
+      badges.append(limitBadge);
+    }
+    top.append(cb, who, badges);
     const facts = node('div', 'facts');
     facts.append(node('span', '', [account.providerName || account.provider, account.plan].filter(Boolean).join(' · ')),
       node('span', 'switch ' + (account.on ? 'on' : 'off'), account.on ? 'On' : 'Off'),
       node('strong', 'score', account.score === null ? '未评分' : account.score + ' 分'));
     wrap.append(top, facts);
-    const source = { override: '手动覆盖', restore: '已恢复', score: '人工评分' }[account.stateReason];
+    const source = { override: '手动覆盖', restore: '已恢复', score: '按评分', timing: '耗时不合格 · 自动降智' }[account.stateReason];
     const c = account.scoreContext;
     const context = [source, c && (c.modelName || c.model), c && (c.effort || '默认')].filter(Boolean);
     if (context.length) wrap.append(node('p', 'help', context.join(' · ')));
@@ -303,25 +311,33 @@ async function reapplyAccount(pin, button) {
 
 function timingAssessment(run) {
   if (!run || run.status !== 'done' || run.durationMs === null || run.durationMs === undefined) return null;
-  const expected = view.data?.expectedSeconds ?? 90;
-  const tolerance = view.data?.toleranceSeconds ?? 30;
-  const low = Math.max(0, expected - tolerance);
-  const high = expected + tolerance;
-  const seconds = run.durationMs / 1000;
-  const actual = seconds.toFixed(1) + ' 秒';
-  if (seconds < low) return { tone: 'warn', label: '疑似降智 · 偏快', reason: `耗时 ${actual}，低于正常范围 ${low}–${high} 秒；仅为初判，请人工复核。` };
-  if (seconds > high) return { tone: 'warn', label: '疑似降智 · 偏慢', reason: `耗时 ${actual}，高于正常范围 ${low}–${high} 秒；仅为初判，请人工复核。` };
-  return { tone: 'ok', label: '耗时正常', reason: `耗时 ${actual}，在正常范围 ${low}–${high} 秒内；仅为初判，不替代人工评分。` };
+  const min = view.data?.minSeconds ?? 60;
+  const max = view.data?.maxSeconds ?? 120;
+  const actual = run.durationMs < 1000 ? Math.round(run.durationMs) + ' 毫秒' : (run.durationMs / 1000).toFixed(1) + ' 秒';
+  const inRange = run.durationMs >= min * 1000 && run.durationMs <= max * 1000;
+  if (run.reviewSource === 'timing') {
+    if (run.reviewScore === 0 && !inRange) {
+      return { tone: 'bad', label: '耗时超限 · 已降智', reason: run.reviewReason || `耗时 ${actual}，不在合格范围 ${min}–${max} 秒内；已自动记 0 分并停止调度，可人工重新评分。` };
+    }
+    const why = run.reviewReason || `耗时 ${actual}，在合格范围 ${min}–${max} 秒内；自动默认评 60 分。`;
+    return { tone: 'ok', label: '耗时合格 · 默认60分', reason: why + ' 可人工重新评分。' };
+  }
+  if (run.reviewSource === 'manual' || (!run.reviewSource && run.reviewedAt)) {
+    if (!inRange) return { tone: 'neutral', label: '已人工复评', reason: `耗时 ${actual}，不在当前合格范围 ${min}–${max} 秒内；已保留人工评分 ${run.reviewScore} 分，不自动覆盖。` };
+    return { tone: 'ok', label: '耗时合格 · 已人工复评', reason: `耗时 ${actual}，在当前合格范围 ${min}–${max} 秒内；当前为人工评分 ${run.reviewScore} 分。` };
+  }
+  if (!inRange) return { tone: 'warn', label: '耗时超限', reason: `耗时 ${actual}，不在合格范围 ${min}–${max} 秒内；等待自动判定。` };
+  return { tone: 'ok', label: '耗时合格', reason: `耗时 ${actual}，在合格范围 ${min}–${max} 秒内；默认评 60 分。` };
 }
 
 function updateTimingHelp() {
   if (!view.data) return;
-  const expected = view.data.expectedSeconds;
-  const tolerance = view.data.toleranceSeconds;
-  const low = Math.max(0, expected - tolerance);
-  const high = expected + tolerance;
-  $('#timing-help').textContent = `正常参考 ${expected} 秒，允许误差 ±${tolerance} 秒。耗时在 ${low}–${high} 秒内初判正常，范围外标记为疑似降智；仅供人工复核，不自动改分或开关账号。修改后自动保存。`;
+  const min = view.data.minSeconds;
+  const max = view.data.maxSeconds;
+  $('#timing-help').textContent = `耗时须在 ${min}–${max} 秒内（含边界）。超出范围自动评 0 分、标记降智并尝试停止该账号调度；范围内默认评 60 分。仍可人工重新评分。修改后自动保存，只影响之后完成的测试。`;
 }
+
+
 
 function formatElapsed(ms) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -406,7 +422,7 @@ function renderRuns() {
       usage.title = usageText(run.usage);
       meta.append(usage);
     }
-    if (run.error) meta.append(node('span', 'error-text', run.error));
+    if (run.error && run.failureKind !== 'rate_limit') meta.append(node('span', 'error-text', run.error));
     if (meta.childNodes.length) item.append(meta);
     const foot = node('div', 'card-foot');
     foot.append(node('span', '', formatTime(run.createdAt)));
@@ -444,25 +460,30 @@ function renderReviewMetaSection() {
   add('状态', statusName(run));
   add('耗时', formatDuration(run.durationMs));
   const timing = timingAssessment(run);
-  add('耗时初判', timing ? timing.reason : '—');
+  add('耗时判定', timing ? timing.reason : '—');
   add('用量', usageText(run.usage));
   add('完成原因', run.finishReason || '—');
   add('题面', run.promptId);
   if (run.responseProvider || run.responseModel) add('实际响应', [run.responseProvider, run.responseModel].filter(Boolean).join(' / '));
-  if (run.error) add('错误', run.error);
+  if (run.error && run.failureKind !== 'rate_limit') add('错误', run.error);
 }
 
 function renderReview() {
   const run = view.selectedRun;
   if (!run) return;
-  $('#review-title').textContent = run.status === 'done' ? '鹈鹕测试结果' : (run.status === 'failed' ? '测试失败' : '测试结果');
+  $('#review-title').textContent = run.failureKind === 'rate_limit' ? '账号限额' : run.status === 'done' ? '鹈鹕测试结果' : (run.status === 'failed' ? '测试失败' : '测试结果');
   $('#review-sub').textContent = run.id + ' · ' + formatTime(run.createdAt);
   renderReviewMetaSection();
-  setInline($('#review-status'), run.status === 'done'
-    ? '保存评分后将按阈值或指定状态同步账号开关。'
-    : run.status === 'failed' ? '测试失败：' + (run.error || '未知错误') + '。失败不改变任何账号评分或状态。'
-    : run.status === 'cancelled' ? '测试已取消，不改变任何账号评分或状态。' : '测试尚未完成。',
-    run.status === 'failed' ? 'error' : '');
+  const limited = run.failureKind === 'rate_limit';
+  setInline($('#review-status'), limited
+    ? '账号触发限额，本次没有可评分的回答，已标记为限额。可稍后手动复测，成功一次后清除标记。'
+    : run.status === 'done'
+      ? (run.reviewSource === 'timing' && run.reviewScore === 0
+        ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
+        : '已按耗时门限自动评分；可修改分数和备注后保存，人工重新应用。')
+      : run.status === 'failed' ? '测试失败：' + (run.error || '未知错误') + '。失败不改变任何账号评分或状态。'
+      : run.status === 'cancelled' ? '测试已取消，不改变任何账号评分或状态。' : '测试尚未完成。',
+    run.status === 'failed' && !limited ? 'error' : '');
 
   const frame = $('#review-preview');
   const noPreview = $('#review-no-preview');
@@ -476,7 +497,7 @@ function renderReview() {
     noPreview.hidden = false;
     noPreview.textContent = run.status === 'done' ? '回答中没有提取到完整的 HTML 代码块；请查看原始回答并人工评分。' : '没有可预览的 HTML。';
   }
-  $('#review-raw').textContent = run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）');
+  $('#review-raw').textContent = run.failureKind === 'rate_limit' ? '（账号触发限额，没有返回回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
 
   const form = $('#score-form');
   form.hidden = run.status !== 'done';
@@ -664,30 +685,33 @@ async function saveConcurrency(input) {
 }
 
 async function saveTiming() {
-  const expectedInput = $('#expected-seconds');
-  const toleranceInput = $('#tolerance-seconds');
-  const expectedSeconds = expectedInput.valueAsNumber;
-  const toleranceSeconds = toleranceInput.valueAsNumber;
-  const validExpected = Number.isInteger(expectedSeconds) && expectedSeconds >= 1 && expectedSeconds <= 3600;
-  const validTolerance = Number.isInteger(toleranceSeconds) && toleranceSeconds >= 0 && toleranceSeconds <= 3600;
-  if (!validExpected || !validTolerance) {
-    setInline($('#timing-feedback'), '参考耗时须为 1–3600 秒，允许误差须为 0–3600 秒的整数。', 'error');
+  const minInput = $('#min-seconds');
+  const maxInput = $('#max-seconds');
+  const minSeconds = minInput.valueAsNumber;
+  const maxSeconds = maxInput.valueAsNumber;
+  const validMin = Number.isInteger(minSeconds) && minSeconds >= 0 && minSeconds <= 86400;
+  const validMax = Number.isInteger(maxSeconds) && maxSeconds >= 1 && maxSeconds <= 86400;
+  if (!validMin || !validMax || minSeconds > maxSeconds) {
+    const message = !validMin || !validMax
+      ? '最短合格时间须为 0–86400 秒、最长合格时间须为 1–86400 秒的整数。'
+      : '最长合格时间不能小于最短合格时间。';
+    setInline($('#timing-feedback'), message, 'error');
     if (view.data) {
-      expectedInput.value = String(view.data.expectedSeconds);
-      toleranceInput.value = String(view.data.toleranceSeconds);
+      minInput.value = String(view.data.minSeconds);
+      maxInput.value = String(view.data.maxSeconds);
     }
     return;
   }
-  if (view.data && expectedSeconds === view.data.expectedSeconds && toleranceSeconds === view.data.toleranceSeconds) {
+  if (view.data && minSeconds === view.data.minSeconds && maxSeconds === view.data.maxSeconds) {
     setInline($('#timing-feedback'), '');
     return;
   }
-  expectedInput.disabled = true;
-  toleranceInput.disabled = true;
+  minInput.disabled = true;
+  maxInput.disabled = true;
   try {
-    const result = await api('/api/settings', { expectedSeconds, toleranceSeconds });
-    Object.assign(view.data, { expectedSeconds: result.expectedSeconds, toleranceSeconds: result.toleranceSeconds });
-    setInline($('#timing-feedback'), '时间设置已保存，结果卡片已按新范围重新初判。', 'ok');
+    const result = await api('/api/settings', { minSeconds, maxSeconds });
+    Object.assign(view.data, { minSeconds: result.minSeconds, maxSeconds: result.maxSeconds });
+    setInline($('#timing-feedback'), '时间门限已保存。之后完成的测试按新范围自动判分；已有成绩不变。', 'ok');
     updateTimingHelp();
     renderRuns();
     if (view.selectedRun) renderReviewMetaSection();
@@ -695,11 +719,13 @@ async function saveTiming() {
   } catch (error) {
     setInline($('#timing-feedback'), error.message, 'error');
     if (view.data) {
-      expectedInput.value = String(view.data.expectedSeconds);
-      toleranceInput.value = String(view.data.toleranceSeconds);
+      minInput.value = String(view.data.minSeconds);
+      maxInput.value = String(view.data.maxSeconds);
     }
-  } finally { expectedInput.disabled = false; toleranceInput.disabled = false; }
+  } finally { minInput.disabled = false; maxInput.disabled = false; }
 }
+
+
 
 function formatInterval(minutes) {
   if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440} 天`;
@@ -809,7 +835,7 @@ async function saveSchedule() {
 }
 
 function syncSettingInputs(data) {
-  for (const [selector, value] of [['#concurrency-input', data.concurrency], ['#expected-seconds', data.expectedSeconds], ['#tolerance-seconds', data.toleranceSeconds]]) {
+  for (const [selector, value] of [['#concurrency-input', data.concurrency], ['#min-seconds', data.minSeconds], ['#max-seconds', data.maxSeconds]]) {
     const input = $(selector);
     if (document.activeElement !== input && input.value !== String(value)) input.value = String(value);
   }
@@ -862,8 +888,8 @@ async function refreshState() {
       view.accountsSig = accountsSig;
       applyPickers();
     }
-    // The timing assessment is derived from these settings, so refresh cards on change.
-    const runsSig = JSON.stringify([data.runs, data.expectedSeconds, data.toleranceSeconds]);
+    // Timing evaluation and threshold-derived states also follow current settings.
+    const runsSig = JSON.stringify([data.runs, data.minSeconds, data.maxSeconds]);
     if (runsSig !== view.runsSig) { view.runsSig = runsSig; renderRuns(); }
     renderHeader();
     updateRestoreButton();
@@ -888,7 +914,7 @@ function bind() {
     if ($('#threshold-save').dataset.armed !== '1') setInline($('#threshold-feedback'), '');
     if ($('#restore-owned').dataset.armed !== '1') setInline($('#restore-feedback'), '');
     setInline($('#execution-feedback'), '');
-    if (!$('#expected-seconds').disabled && !$('#tolerance-seconds').disabled) setInline($('#timing-feedback'), '');
+    if (!$('#min-seconds').disabled && !$('#max-seconds').disabled) setInline($('#timing-feedback'), '');
     if (!$('#schedule-save').disabled) {
       view.scheduleDirty = false;
       if (view.data?.schedule) syncScheduleControls(view.data.schedule);
@@ -915,8 +941,8 @@ function bind() {
   $('#effort-select').addEventListener('change', renderAccountList);
   $('#run-count').addEventListener('input', updateStartButton);
   $('#concurrency-input').addEventListener('change', (event) => saveConcurrency(event.currentTarget));
-  $('#expected-seconds').addEventListener('change', saveTiming);
-  $('#tolerance-seconds').addEventListener('change', saveTiming);
+  $('#min-seconds').addEventListener('change', saveTiming);
+  $('#max-seconds').addEventListener('change', saveTiming);
   const markScheduleDirty = () => { view.scheduleDirty = true; setInline($('#schedule-feedback'), ''); };
   $('#schedule-enabled').addEventListener('change', () => { markScheduleDirty(); updateScheduleButtonLabel(); });
   $('#schedule-interval').addEventListener('input', markScheduleDirty);

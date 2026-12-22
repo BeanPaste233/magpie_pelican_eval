@@ -56,6 +56,7 @@ test('packaged server hook uses MAGPIE_ADDR and applies scores at the threshold 
     return result;
   };
   await post('admin-key', { key: fake.adminKey });
+  await post('settings', { minSeconds: 0, maxSeconds: 86400 });
   const created = await post('runs', { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', count: 1 });
   const [runId] = created.runIds;
   await waitFor(async () => {

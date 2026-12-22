@@ -77,3 +77,41 @@ test('requestPelican rejects malformed SSE JSON events', async () => {
   const fetchImpl = async () => new Response('data: not-json\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
   await assert.rejects(requestPelican({ baseUrl: 'http://x', pin: 'p', modelId: 'm', prompt: 'p', fetchImpl }), /无效的 JSON 事件/);
 });
+
+test('rate-limited responses become a compact marker across HTTP, JSON, SSE and embedded content', async () => {
+  const failure = async (response) => {
+    try {
+      await requestPelican({ baseUrl: 'http://magpie.test', pin: 'codex/a', modelId: 'm', prompt: 'p', fetchImpl: async () => response });
+      assert.fail('expected a gateway failure');
+    } catch (error) {
+      assert.ok(error instanceof GatewayError);
+      return error;
+    }
+  };
+  const raw = 'RAW_UPSTREAM_SENTINEL';
+  const jsonHeaders = { 'content-type': 'application/json' };
+  const cases = [
+    new Response(JSON.stringify({ error: { message: 'Usage limit reached ' + raw, type: 'rate_limit_exceeded', code: 'usage_limit_reached', retry_after: 30 } }), { status: 429, headers: { ...jsonHeaders, 'retry-after': '45' } }),
+    new Response(JSON.stringify({ error: { message: 'Weekly quota exhausted ' + raw, code: 'quota_exceeded' } }), { status: 403, headers: jsonHeaders }),
+    new Response(JSON.stringify({ error: { message: 'Too many requests ' + raw, type: 'rate_limit_error' } }), { status: 200, headers: jsonHeaders }),
+    new Response('data: ' + JSON.stringify({ error: { message: 'usage limit ' + raw, code: 'usage_limit_reached' } }) + '\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ error: { message: 'Chinese 限额 ' + raw, code: 'quota_exceeded' }, type: 'error' }), finish_reason: 'stop' } }] }), { status: 200, headers: jsonHeaders }),
+  ];
+  for (const response of cases) {
+    const error = await failure(response);
+    assert.equal(error.rateLimited, true);
+    assert.equal(error.message, '账号触发限额，本次未完成测试');
+    assert.equal(error.message.includes(raw), false);
+    assert.equal(error.message.includes('{'), false);
+  }
+  const withRetry = await failure(cases[0]);
+  assert.equal(withRetry.retryAfterMs, 45000);
+});
+
+test('other upstream JSON errors keep only their message and status, not the raw envelope', async () => {
+  const fetchImpl = async () => new Response(JSON.stringify({ error: { message: 'Upstream broke somewhere', type: 'server_error', code: 'internal_error' } }), { status: 500, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(
+    requestPelican({ baseUrl: 'http://magpie.test', pin: 'codex/a', modelId: 'm', prompt: 'p', fetchImpl }),
+    (error) => error instanceof GatewayError && error.rateLimited === false && error.status === 500 && /HTTP 500/.test(error.message) && error.message.includes('Upstream broke somewhere') && !error.message.includes('{') && !error.message.includes('server_error'),
+  );
+});

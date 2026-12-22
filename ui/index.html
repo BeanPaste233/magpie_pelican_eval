@@ -70,12 +70,12 @@ magpie gateway-key admin &lt;id&gt; local</pre>
     </div>
     <div class="timing-row">
       <div>
-        <h3><label for="expected-seconds">耗时初判</label></h3>
+        <h3><label for="min-seconds">测试时间门限</label></h3>
         <p id="timing-help" class="help"></p>
       </div>
       <div class="timing-controls">
-        <label class="field"><span>参考耗时（秒）</span><input id="expected-seconds" type="number" min="1" max="3600" step="1" value="90" inputmode="numeric" title="正常生成一次的参考耗时，修改后自动保存"></label>
-        <label class="field"><span>允许误差（±秒）</span><input id="tolerance-seconds" type="number" min="0" max="3600" step="1" value="30" inputmode="numeric" title="相对参考耗时允许的正常波动，修改后自动保存"></label>
+        <label class="field"><span>最短合格时间（秒）</span><input id="min-seconds" type="number" min="0" max="86400" step="1" value="60" inputmode="numeric" title="最短合格耗时，含边界；0 表示不限下限。修改后自动保存"></label>
+        <label class="field"><span>最长合格时间（秒）</span><input id="max-seconds" type="number" min="1" max="86400" step="1" value="120" inputmode="numeric" title="最长合格耗时，含边界。修改后自动保存"></label>
       </div>
     </div>
     <p id="timing-feedback" class="inline-status" role="status"></p>
@@ -90,7 +90,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <span id="schedule-next" class="help"></span>
       </div>
     </div>
-    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，结果只进入「待评分」，不会自动改分或开关账号。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。支持 1 分钟至 365 天，可按分钟、小时或天设置。</p>
+    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，完成后与手动测试一样按时间门限自动评分并尝试联动调度，仍可人工复评。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。支持 1 分钟至 365 天，可按分钟、小时或天设置。</p>
     <div class="schedule-controls">
       <label class="check-line schedule-enabled"><input type="checkbox" id="schedule-enabled">启用周期测试</label>
       <label class="field"><span>测试周期（每隔）</span><div class="interval-controls"><input id="schedule-interval" type="number" min="1" max="8760" step="1" value="12" inputmode="numeric" title="测试周期支持 1 分钟至 365 天"><select id="schedule-unit" aria-label="周期单位"><option value="minutes">分钟</option><option value="hours" selected>小时</option><option value="days">天</option></select></div></label>
