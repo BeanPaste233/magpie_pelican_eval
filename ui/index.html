@@ -90,10 +90,10 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <span id="schedule-next" class="help"></span>
       </div>
     </div>
-    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，结果只进入「待评分」，不会自动改分或开关账号。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。</p>
+    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，结果只进入「待评分」，不会自动改分或开关账号。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。支持 1 分钟至 365 天，可按分钟、小时或天设置。</p>
     <div class="schedule-controls">
       <label class="check-line schedule-enabled"><input type="checkbox" id="schedule-enabled">启用周期测试</label>
-      <label class="field"><span>测试周期（每隔）</span><div class="interval-controls"><input id="schedule-interval" type="number" min="6" max="8760" step="1" value="12" inputmode="numeric"><select id="schedule-unit" aria-label="周期单位"><option value="hours">小时</option><option value="days">天</option></select></div></label>
+      <label class="field"><span>测试周期（每隔）</span><div class="interval-controls"><input id="schedule-interval" type="number" min="1" max="8760" step="1" value="12" inputmode="numeric" title="测试周期支持 1 分钟至 365 天"><select id="schedule-unit" aria-label="周期单位"><option value="minutes">分钟</option><option value="hours" selected>小时</option><option value="days">天</option></select></div></label>
       <button id="schedule-save" class="btn primary" type="button">保存并启用</button>
     </div>
     <p id="schedule-summary" class="schedule-summary"></p>

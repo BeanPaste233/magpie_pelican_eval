@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { withTestPort } from './helpers/ports.mjs';
 import { createEvalService } from '../lib/service.mjs';
 import { PELICAN_PROMPT, PROMPT_SHA256 } from '../lib/prompt.mjs';
+import { normaliseState } from '../lib/store.mjs';
 import { makeHarness, startRunAndWait, waitFor } from './helpers/harness.mjs';
 
 function acct(state, pin) { return state.accounts.find((a) => a.pin === pin); }
@@ -472,12 +473,12 @@ test('periodic tests are opt-in, save a snapshot, wait until due and never auto 
   const h = await makeHarness(t, { now: () => clock });
   let state = await h.getState();
   assert.equal(state.schedule.enabled, false);
-  assert.equal(state.schedule.intervalHours, 12);
+  assert.equal(state.schedule.intervalMinutes, 720);
   assert.deepEqual(state.schedule.targets, []);
   assert.equal(state.schedule.nextRunAt, null);
-  const valid = { enabled: true, intervalHours: 6, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: 'high', count: 2 };
+  const valid = { enabled: true, intervalMinutes: 60, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: 'high', count: 2 };
   for (const patch of [
-    { intervalHours: 5 }, { intervalHours: 6.5 }, { intervalHours: 8761 }, { targets: [] },
+    { intervalMinutes: 0 }, { intervalMinutes: -5 }, { intervalMinutes: 1.5 }, { intervalMinutes: 525601 }, { targets: [] },
     { targets: ['codex/missing'] }, { modelId: 'codex/not-a-model' }, { effort: 'xhigh' }, { count: 0 }, { count: 11 },
     { targets: Array.from({ length: 33 }, (_, i) => 'codex/acct-' + i) },
   ]) {
@@ -489,7 +490,8 @@ test('periodic tests are opt-in, save a snapshot, wait until due and never auto 
   assert.deepEqual(state.schedule.targets, []);
   const saved = await h.call('/api/schedule', valid);
   assert.equal(saved.schedule.enabled, true);
-  assert.equal(saved.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.equal(saved.schedule.intervalMinutes, 60);
+  assert.equal(saved.schedule.nextRunAt, clock + 60 * 60 * 1000);
   assert.deepEqual(saved.schedule.targets, valid.targets);
   assert.equal(saved.schedule.count, 2);
   assert.equal(saved.schedule.effort, 'high');
@@ -497,7 +499,7 @@ test('periodic tests are opt-in, save a snapshot, wait until due and never auto 
   state = await h.getState();
   assert.equal(state.runs.length, 0);
   assert.equal(h.fake.chatCalls.length, 0);
-  clock += 6 * 60 * 60 * 1000 - 1;
+  clock += 60 * 60 * 1000 - 1;
   let ticked = await h.svc.tickSchedule();
   assert.equal(ticked.skipped, true);
   assert.equal(ticked.reason, 'not-due');
@@ -510,7 +512,7 @@ test('periodic tests are opt-in, save a snapshot, wait until due and never auto 
   state = await h.getState();
   assert.equal(state.runs.length, 4);
   assert.equal(state.schedule.lastRunAt, clock);
-  assert.equal(state.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.equal(state.schedule.nextRunAt, clock + 60 * 60 * 1000);
   assert.equal(state.schedule.lastError, null);
   for (const pin of valid.targets) {
     const runs = state.runs.filter((r) => r.accountPin === pin);
@@ -557,7 +559,7 @@ test('periodic cycles skip while the previous cycle is active, and stopping canc
     await new Promise((resolve) => releases.push(resolve));
     try { res.end('data: [DONE]\n\n'); } catch {} finally { active--; }
   });
-  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 360, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   clock = saved.schedule.nextRunAt;
   let ticked = await h.svc.tickSchedule();
   assert.equal(ticked.created, 2);
@@ -602,7 +604,7 @@ test('periodic cycles skip while the previous cycle is active, and stopping canc
 test('periodic failures wait for the next interval, skip missing accounts and resume after recovery', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 5, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
-  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 360, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
   const second = h.fake.accounts.findIndex((a) => a.pin === 'codex/acct-b');
   const removedB = h.fake.accounts.splice(second, 1)[0];
   clock = saved.schedule.nextRunAt;
@@ -647,7 +649,7 @@ test('periodic failures wait for the next interval, skip missing accounts and re
 test('a due periodic test recovers after restart and runs once for missed intervals', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 6, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
-  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'low', count: 1 });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 360, targets: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'low', count: 1 });
   const sixHours = 6 * 60 * 60 * 1000;
   assert.equal(saved.schedule.nextRunAt, clock + sixHours);
   await h.svc.close();
@@ -681,8 +683,9 @@ test('a due periodic test recovers after restart and runs once for missed interv
 test('background sweep automatically launches a due periodic cycle without a manual click', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 8, 0, 0);
   const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 20 });
-  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
-  assert.equal(saved.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  const saved = await h.call('/api/schedule', { enabled: true, intervalMinutes: 1, targets: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  assert.equal(saved.schedule.intervalMinutes, 1);
+  assert.equal(saved.schedule.nextRunAt, clock + 60 * 1000);
   assert.equal((await h.getState()).runs.length, 0);
   clock = saved.schedule.nextRunAt;
   const state = await waitFor(async () => {
@@ -694,4 +697,16 @@ test('background sweep automatically launches a due periodic cycle without a man
   assert.equal(state.runs[0].reviewScore, null);
   assert.equal(state.schedule.lastCycleId, 1);
   assert.equal(state.schedule.lastRunAt, clock);
+});
+
+test('saved hour schedules migrate to minutes without changing their timing', () => {
+  const migrated = normaliseState({ schedule: { enabled: true, intervalHours: 6, targets: ['codex/acct-a'], modelId: 'codex/gpt-5.5', count: 1 } });
+  assert.equal(migrated.schedule.intervalMinutes, 360);
+  assert.equal(migrated.schedule.enabled, true);
+  assert.equal(migrated.schedule.modelId, 'codex/gpt-5.5');
+  const oneMinute = normaliseState({ schedule: { enabled: true, intervalMinutes: 1, targets: ['codex/acct-a'], modelId: 'codex/gpt-5.5', count: 1 } });
+  assert.equal(oneMinute.schedule.intervalMinutes, 1);
+  assert.equal(oneMinute.schedule.enabled, true);
+  const defaults = normaliseState({});
+  assert.equal(defaults.schedule.intervalMinutes, 720);
 });

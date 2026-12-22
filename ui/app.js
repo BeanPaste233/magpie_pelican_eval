@@ -701,15 +701,19 @@ async function saveTiming() {
   } finally { expectedInput.disabled = false; toleranceInput.disabled = false; }
 }
 
-function formatInterval(hours) {
-  return hours >= 24 && hours % 24 === 0 ? `${hours / 24} 天` : `${hours} 小时`;
+function formatInterval(minutes) {
+  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440} 天`;
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
 }
 
 function updateScheduleBounds() {
   const unit = $('#schedule-unit').value;
   const input = $('#schedule-interval');
-  input.min = unit === 'days' ? '1' : '6';
-  input.max = unit === 'days' ? '365' : '8760';
+  const ranges = { minutes: [1, 525600], hours: [1, 8760], days: [1, 365] };
+  const range = ranges[unit] || ranges.minutes;
+  input.min = String(range[0]);
+  input.max = String(range[1]);
 }
 
 function updateScheduleButtonLabel() {
@@ -720,10 +724,11 @@ function updateScheduleButtonLabel() {
 
 function syncScheduleControls(schedule) {
   $('#schedule-enabled').checked = schedule.enabled;
-  const wholeDays = schedule.intervalHours >= 24 && schedule.intervalHours % 24 === 0;
-  view.scheduleUnit = wholeDays ? 'days' : 'hours';
+  const minutes = schedule.intervalMinutes;
+  if (minutes >= 1440 && minutes % 1440 === 0) { view.scheduleUnit = 'days'; $('#schedule-interval').value = String(minutes / 1440); }
+  else if (minutes >= 60 && minutes % 60 === 0) { view.scheduleUnit = 'hours'; $('#schedule-interval').value = String(minutes / 60); }
+  else { view.scheduleUnit = 'minutes'; $('#schedule-interval').value = String(minutes); }
   $('#schedule-unit').value = view.scheduleUnit;
-  $('#schedule-interval').value = String(wholeDays ? schedule.intervalHours / 24 : schedule.intervalHours);
   updateScheduleBounds();
   updateScheduleButtonLabel();
 }
@@ -748,7 +753,7 @@ function renderSchedule() {
       const found = account.models.find((m) => m.id === schedule.modelId);
       if (found?.name) { modelName = found.name; break; }
     }
-    summary.textContent = `已保存配置：每 ${formatInterval(schedule.intervalHours)} · ${names.length} 个账号（${names.join('、')}） · ${modelName} / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
+    summary.textContent = `已保存配置：每 ${formatInterval(schedule.intervalMinutes)} · ${names.length} 个账号（${names.join('、')}） · ${modelName} / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
   }
   const notes = [];
   if (schedule.lastRunAt) notes.push(`上次触发 ${formatTime(schedule.lastRunAt)}`);
@@ -768,13 +773,15 @@ async function saveSchedule() {
   if (enabled) {
     const intervalValue = $('#schedule-interval').valueAsNumber;
     const intervalUnit = $('#schedule-unit').value;
-    const intervalHours = intervalUnit === 'days' ? intervalValue * 24 : intervalValue;
-    const validInterval = Number.isInteger(intervalValue) && (intervalUnit === 'days'
-      ? intervalValue >= 1 && intervalValue <= 365 : intervalValue >= 6 && intervalValue <= 8760);
+    const unitFactors = { minutes: 1, hours: 60, days: 1440 };
+    const unitMaximums = { minutes: 525600, hours: 8760, days: 365 };
+    const factor = unitFactors[intervalUnit] || 0;
+    const validInterval = factor > 0 && Number.isInteger(intervalValue) && intervalValue >= 1 && intervalValue <= unitMaximums[intervalUnit];
     if (!validInterval) {
-      setInline($('#schedule-feedback'), '测试周期须为 6–8760 小时的整数（按天设置时为 1–365 天）。', 'error');
+      setInline($('#schedule-feedback'), '测试周期须为 1 分钟至 365 天的整数，可按分钟、小时或天设置。', 'error');
       return;
     }
+    const intervalMinutes = intervalValue * factor;
     const modelId = $('#model-select').value;
     const effort = $('#effort-select').value || null;
     const count = $('#run-count').valueAsNumber;
@@ -782,7 +789,7 @@ async function saveSchedule() {
     if (!targets.length) { setInline($('#schedule-feedback'), '请先在下方「账号状态」勾选参与周期测试的账号。', 'error'); return; }
     if (!modelId) { setInline($('#schedule-feedback'), '请先选择周期测试使用的模型。', 'error'); return; }
     if (!Number.isInteger(count) || count < 1 || count > 10) { setInline($('#schedule-feedback'), '每个账号的周期测试次数须为 1–10 的整数。', 'error'); return; }
-    Object.assign(body, { enabled: true, intervalHours, targets, modelId, effort, count });
+    Object.assign(body, { enabled: true, intervalMinutes, targets, modelId, effort, count });
   }
   button.disabled = true;
   setInline($('#schedule-feedback'), enabled ? '正在保存周期设置…' : '正在停止周期测试…', '');
@@ -915,10 +922,16 @@ function bind() {
   $('#schedule-interval').addEventListener('input', markScheduleDirty);
   $('#schedule-unit').addEventListener('change', (event) => {
     const next = event.currentTarget.value;
+    const factors = { minutes: 1, hours: 60, days: 1440 };
+    const maximums = { minutes: 525600, hours: 8760, days: 365 };
     const raw = $('#schedule-interval').valueAsNumber;
-    if (Number.isInteger(raw) && raw > 0) {
-      const hours = view.scheduleUnit === 'days' ? raw * 24 : raw;
-      $('#schedule-interval').value = String(next === 'days' ? Math.max(1, Math.round(hours / 24)) : Math.min(8760, Math.max(6, hours)));
+    const previousFactor = factors[view.scheduleUnit];
+    const nextFactor = factors[next];
+    if (Number.isInteger(raw) && raw > 0 && previousFactor && nextFactor) {
+      const minutes = raw * previousFactor;
+      const converted = minutes / nextFactor;
+      const rounded = Number.isInteger(converted) ? converted : Math.max(1, Math.round(converted));
+      $('#schedule-interval').value = String(Math.min(maximums[next], rounded));
     }
     view.scheduleUnit = next;
     updateScheduleBounds();

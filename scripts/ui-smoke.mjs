@@ -355,20 +355,20 @@ try {
   await scheduledPage.selectOption('#effort-select', 'high');
   await scheduledPage.fill('#run-count', '2');
   await scheduledPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
-  await scheduledPage.fill('#schedule-interval', '6');
+  await scheduledPage.fill('#schedule-interval', '1');
   await scheduledPage.click('#schedule-save');
   await waitFor(async () => (await scheduled.getState()).schedule.enabled === true);
   await scheduledPage.waitForFunction(() => document.querySelector('#schedule-feedback').textContent.includes('周期测试已启用'));
   let scheduleState = await scheduled.getState();
-  const sixHours = 6 * 60 * 60 * 1000;
-  if (scheduleState.schedule.intervalHours !== 6 || scheduleState.schedule.nextRunAt !== scheduleClock.now + sixHours) throw new Error('schedule deadline saved incorrectly');
+  const oneHour = 60 * 60 * 1000;
+  if (scheduleState.schedule.intervalMinutes !== 60 || scheduleState.schedule.nextRunAt !== scheduleClock.now + oneHour) throw new Error('schedule deadline saved incorrectly');
   if (scheduleState.schedule.modelId !== 'codex/gpt-5.5' || scheduleState.schedule.effort !== 'high' || scheduleState.schedule.count !== 2) throw new Error('schedule snapshot not saved');
   if (scheduleState.schedule.targets.join(',') !== 'codex/acct-a') throw new Error('schedule targets not saved');
   if (scheduleState.runs.length !== 0 || scheduled.fake.chatCalls.length !== 0) throw new Error('schedule should not run before due');
   const summary = await scheduledPage.locator('#schedule-summary').textContent();
-  if (!summary.includes('每 6 小时') || !summary.includes('Codex A') || !summary.includes('GPT-5.5') || !summary.includes('high') || !summary.includes('每账号 2 次')) throw new Error('unexpected schedule summary: ' + summary);
+  if (!summary.includes('每 1 小时') || !summary.includes('Codex A') || !summary.includes('GPT-5.5') || !summary.includes('high') || !summary.includes('每账号 2 次')) throw new Error('unexpected schedule summary: ' + summary);
   if (await scheduledPage.locator('#schedule-status').textContent() !== '已启用' || !(await scheduledPage.locator('#schedule-next').textContent()).includes('下次预计')) throw new Error('enabled schedule status missing');
-  scheduleClock.now += sixHours;
+  scheduleClock.now += oneHour;
   const cycle = await scheduled.svc.tickSchedule();
   if (!cycle.ok || cycle.created !== 2) throw new Error('scheduled cycle did not enqueue: ' + JSON.stringify(cycle));
   await scheduledPage.waitForFunction(() => document.querySelector('#run-total').textContent === '2');
@@ -389,6 +389,17 @@ try {
   await scheduledPage.waitForFunction(() => document.querySelector('#schedule-status').textContent === '未启用' && document.querySelector('#schedule-feedback').textContent.includes('周期测试已停止'));
   scheduleState = await scheduled.getState();
   if (scheduleState.schedule.nextRunAt !== null || scheduleState.runs.length !== 2 || scheduleState.runs.some((r) => r.status !== 'done')) throw new Error('disabling lost completed periodic results');
+  // Switching to minutes converts the saved one hour to 60; one minute itself is accepted.
+  await scheduledPage.selectOption('#schedule-unit', 'minutes');
+  if (await scheduledPage.inputValue('#schedule-interval') !== '60') throw new Error('hour to minute conversion failed');
+  await scheduledPage.fill('#schedule-interval', '1');
+  await scheduledPage.check('#schedule-enabled');
+  await scheduledPage.click('#schedule-save');
+  await waitFor(async () => { const s = await scheduled.getState(); return s.schedule.enabled && s.schedule.intervalMinutes === 1 && s.schedule.nextRunAt === scheduleClock.now + 60 * 1000; });
+  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-summary').textContent.includes('每 1 分钟'));
+  await scheduledPage.uncheck('#schedule-enabled');
+  await scheduledPage.click('#schedule-save');
+  await waitFor(async () => (await scheduled.getState()).schedule.enabled === false);
   await scheduledPage.close();
 
   // Simulate the magpie web page.service proxy under a path prefix. Every
