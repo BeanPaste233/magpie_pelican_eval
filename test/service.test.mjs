@@ -466,3 +466,232 @@ test('test settings validate timing tolerance and survive restart without changi
   assert.equal(state.toleranceSeconds, 15);
   assert.equal(state.adminConfigured, false);
 });
+
+test('periodic tests are opt-in, save a snapshot, wait until due and never auto score', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 3, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  let state = await h.getState();
+  assert.equal(state.schedule.enabled, false);
+  assert.equal(state.schedule.intervalHours, 12);
+  assert.deepEqual(state.schedule.targets, []);
+  assert.equal(state.schedule.nextRunAt, null);
+  const valid = { enabled: true, intervalHours: 6, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: 'high', count: 2 };
+  for (const patch of [
+    { intervalHours: 5 }, { intervalHours: 6.5 }, { intervalHours: 8761 }, { targets: [] },
+    { targets: ['codex/missing'] }, { modelId: 'codex/not-a-model' }, { effort: 'xhigh' }, { count: 0 }, { count: 11 },
+    { targets: Array.from({ length: 33 }, (_, i) => 'codex/acct-' + i) },
+  ]) {
+    const bad = await h.request('/api/schedule', { ...valid, ...patch });
+    assert.equal(bad.status, 400, JSON.stringify(patch));
+  }
+  state = await h.getState();
+  assert.equal(state.schedule.enabled, false);
+  assert.deepEqual(state.schedule.targets, []);
+  const saved = await h.call('/api/schedule', valid);
+  assert.equal(saved.schedule.enabled, true);
+  assert.equal(saved.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.deepEqual(saved.schedule.targets, valid.targets);
+  assert.equal(saved.schedule.count, 2);
+  assert.equal(saved.schedule.effort, 'high');
+  assert.equal(saved.schedule.modelId, 'codex/gpt-5.5');
+  state = await h.getState();
+  assert.equal(state.runs.length, 0);
+  assert.equal(h.fake.chatCalls.length, 0);
+  clock += 6 * 60 * 60 * 1000 - 1;
+  let ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.skipped, true);
+  assert.equal(ticked.reason, 'not-due');
+  assert.equal((await h.getState()).runs.length, 0);
+  clock += 1;
+  ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, true);
+  assert.equal(ticked.created, 4);
+  assert.equal(ticked.cycleId, 1);
+  state = await h.getState();
+  assert.equal(state.runs.length, 4);
+  assert.equal(state.schedule.lastRunAt, clock);
+  assert.equal(state.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.equal(state.schedule.lastError, null);
+  for (const pin of valid.targets) {
+    const runs = state.runs.filter((r) => r.accountPin === pin);
+    assert.equal(runs.length, 2);
+    for (const run of runs) {
+      assert.equal(run.model, 'codex/gpt-5.5');
+      assert.equal(run.effort, 'high');
+      assert.equal(run.source, 'schedule');
+      assert.equal(run.reviewedAt, null);
+      assert.equal(run.reviewScore, null);
+    }
+  }
+  state = await waitFor(async () => {
+    const snapshot = await h.getState();
+    return snapshot.runs.length === 4 && snapshot.runs.every((r) => r.status === 'done') ? snapshot : null;
+  });
+  assert.ok(state.runs.every((r) => r.reviewedAt === null && r.reviewScore === null && r.reviewState === null));
+  assert.ok(state.accounts.every((a) => a.on === true && a.state === 'schedulable' && a.score === null));
+  assert.equal(h.fake.adminCalls.length, 0);
+  clock = state.schedule.nextRunAt;
+  ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, true);
+  assert.equal(ticked.created, 4);
+  assert.equal(ticked.cycleId, 2);
+  state = await h.getState();
+  assert.equal(state.runs.length, 8);
+  assert.equal(state.schedule.lastCycleId, 2);
+});
+
+test('periodic cycles skip while the previous cycle is active, and stopping cancels only scheduled work', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 4, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  const releases = [];
+  let active = 0;
+  let maxActive = 0;
+  let started = 0;
+  t.after(() => { for (const release of releases.splice(0)) release(); });
+  h.fake.setChatHandler(async (call, res) => {
+    started++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'chatgpt-api' });
+    res.write(': held\n\n');
+    await new Promise((resolve) => releases.push(resolve));
+    try { res.end('data: [DONE]\n\n'); } catch {} finally { active--; }
+  });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  clock = saved.schedule.nextRunAt;
+  let ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.created, 2);
+  await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.filter((r) => r.status === 'running').length === 1 && s.runs.filter((r) => r.status === 'queued').length === 1;
+  });
+  const heldFirstCycle = clock;
+  clock += 6 * 60 * 60 * 1000;
+  ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.skipped, true);
+  assert.equal(ticked.reason, 'busy');
+  let state = await h.getState();
+  assert.equal(state.runs.length, 2);
+  assert.equal(state.schedule.lastCycleId, 1);
+  assert.equal(state.schedule.lastRunAt, heldFirstCycle);
+  assert.equal(state.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.match(state.schedule.lastError, /上一周期/);
+  const manual = await h.call('/api/runs', { accounts: ['chatgpt-api/acct-c'], modelId: 'chatgpt-api/gpt-5.5', effort: null, count: 1 });
+  state = await h.getState();
+  assert.equal(state.runs.find((r) => r.id === manual.runIds[0]).status, 'queued');
+  const disabled = await h.call('/api/schedule', { enabled: false });
+  assert.equal(disabled.cancelled, 2);
+  state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.filter((r) => r.source === 'schedule' && r.status === 'cancelled').length === 2 && s.runs.find((r) => r.id === manual.runIds[0]).status === 'running' ? s : null;
+  });
+  assert.equal(state.schedule.enabled, false);
+  assert.equal(state.schedule.nextRunAt, null);
+  await waitFor(() => releases.length === 2);
+  for (const release of releases.splice(0)) release();
+  const manualDone = await h.waitRun(manual.runIds[0]);
+  assert.equal(manualDone.status, 'done');
+  assert.equal(manualDone.source, 'manual');
+  // The mock handler still counts the aborted upstream until its gate is released.
+  assert.equal(started, 2);
+  state = await h.getState();
+  assert.equal(state.runs.filter((r) => r.source === 'schedule' && r.status === 'done').length, 0);
+  assert.equal(h.fake.adminCalls.length, 0);
+});
+
+test('periodic failures wait for the next interval, skip missing accounts and resume after recovery', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 5, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  const second = h.fake.accounts.findIndex((a) => a.pin === 'codex/acct-b');
+  const removedB = h.fake.accounts.splice(second, 1)[0];
+  clock = saved.schedule.nextRunAt;
+  let ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, true);
+  assert.equal(ticked.created, 1);
+  assert.equal(ticked.skipped, 1);
+  let state = await h.getState();
+  assert.equal(state.runs.length, 1);
+  assert.equal(state.runs[0].accountPin, 'codex/acct-a');
+  assert.match(state.schedule.lastError, /账号清单/);
+  const firstRunAt = state.schedule.lastRunAt;
+  const firstDeadline = clock + 6 * 60 * 60 * 1000;
+  assert.equal(state.schedule.nextRunAt, firstDeadline);
+  await waitFor(async () => (await h.getState()).runs[0].status === 'done');
+  const first = h.fake.accounts.findIndex((a) => a.pin === 'codex/acct-a');
+  const removedA = h.fake.accounts.splice(first, 1)[0];
+  clock += 6 * 60 * 60 * 1000;
+  ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, false);
+  assert.equal(ticked.created, 0);
+  state = await h.getState();
+  assert.equal(state.runs.length, 1);
+  assert.equal(state.schedule.lastCycleId, 1);
+  assert.equal(state.schedule.lastRunAt, firstRunAt);
+  assert.equal(state.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.match(state.schedule.lastError, /codex\/acct-a/);
+  assert.match(state.schedule.lastError, /codex\/acct-b/);
+  h.fake.accounts.push(removedA, removedB);
+  clock += 6 * 60 * 60 * 1000;
+  ticked = await h.svc.tickSchedule();
+  assert.equal(ticked.ok, true);
+  assert.equal(ticked.created, 2);
+  assert.equal(ticked.cycleId, 2);
+  state = await h.getState();
+  assert.equal(state.schedule.lastError, null);
+  assert.equal(state.runs.length, 3);
+  assert.deepEqual(state.runs.filter((r) => r.source === 'schedule').map((r) => r.accountPin).sort(), ['codex/acct-a', 'codex/acct-a', 'codex/acct-b']);
+  assert.equal(h.fake.adminCalls.length, 0);
+});
+
+test('a due periodic test recovers after restart and runs once for missed intervals', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 6, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'low', count: 1 });
+  const sixHours = 6 * 60 * 60 * 1000;
+  assert.equal(saved.schedule.nextRunAt, clock + sixHours);
+  await h.svc.close();
+  clock += sixHours * 3 + 12345;
+  const svc2 = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, env: { MAGPIE_PELICAN_ADMIN_KEY: 'test-admin-key' }, log: () => {}, now: () => clock });
+  await withTestPort((port) => svc2.listen(port));
+  t.after(async () => { try { await svc2.close(); } catch {} });
+  const readState = async () => {
+    const response = await fetch('http://127.0.0.1:' + svc2.port + '/api/state', { headers: { 'x-pelican-token': svc2.token } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  let state = await waitFor(async () => {
+    const snapshot = await readState();
+    return snapshot.runs.length === 1 ? snapshot : null;
+  });
+  assert.equal(state.schedule.enabled, true);
+  assert.deepEqual(state.schedule.targets, ['codex/acct-a']);
+  assert.equal(state.schedule.effort, 'low');
+  assert.equal(state.schedule.lastCycleId, 1);
+  assert.equal(state.schedule.lastRunAt, clock);
+  assert.equal(state.schedule.nextRunAt, clock + sixHours);
+  assert.equal(state.runs[0].source, 'schedule');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  state = await readState();
+  assert.equal(state.runs.length, 1);
+  assert.equal(state.runs[0].status, 'done');
+  assert.equal(state.runs[0].reviewScore, null);
+});
+
+test('background sweep automatically launches a due periodic cycle without a manual click', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 8, 0, 0);
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 20 });
+  const saved = await h.call('/api/schedule', { enabled: true, intervalHours: 6, targets: ['codex/acct-b'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  assert.equal(saved.schedule.nextRunAt, clock + 6 * 60 * 60 * 1000);
+  assert.equal((await h.getState()).runs.length, 0);
+  clock = saved.schedule.nextRunAt;
+  const state = await waitFor(async () => {
+    const snapshot = await h.getState();
+    return snapshot.runs.length === 1 && snapshot.runs[0].status === 'done' ? snapshot : null;
+  });
+  assert.equal(state.runs[0].source, 'schedule');
+  assert.equal(state.runs[0].accountPin, 'codex/acct-b');
+  assert.equal(state.runs[0].reviewScore, null);
+  assert.equal(state.schedule.lastCycleId, 1);
+  assert.equal(state.schedule.lastRunAt, clock);
+});

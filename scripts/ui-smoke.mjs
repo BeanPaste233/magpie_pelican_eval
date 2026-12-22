@@ -24,7 +24,7 @@ try {
   await page.goto(h.base + '/?theme=light', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.querySelectorAll('#account-list input[type=checkbox]').length === 3);
   const headings = await page.locator('main h2, .threshold-row h3').allTextContents();
-  if (headings.join('/') !== '调度联动/鹈鹕测试配置/评分阈值/测试结果/账号状态') throw new Error('unexpected layout: ' + headings);
+  if (headings.join('/') !== '调度联动/鹈鹕测试配置/评分阈值/周期测试/测试结果/账号状态') throw new Error('unexpected layout: ' + headings.join('/'));
   if (await page.locator('#test-config input[type=checkbox]').count()) throw new Error('account checkboxes in configuration');
   if (await page.locator('#model-select').isDisabled()) throw new Error('model selection requires an account');
   if (await page.locator('#admin-fields').isVisible()) throw new Error('configured key field should be collapsed');
@@ -338,6 +338,59 @@ try {
   if (!timingMeta.includes('耗时初判') || !timingMeta.includes('高于正常范围 1–1 秒')) throw new Error('review missing timing hint: ' + timingMeta);
   await parallelPage.close();
 
+  // Periodic retests are configured at the top, run as pending reviews and stop cleanly.
+  const scheduleClock = { now: Date.UTC(2026, 11, 22, 7, 0, 0) };
+  const scheduled = await makeHarness(t, { now: () => scheduleClock.now });
+  const scheduledPage = await browser.newPage({ viewport: { width: 1280, height: 1180 } });
+  scheduledPage.setDefaultTimeout(8000);
+  await scheduledPage.goto(scheduled.base + '/?theme=light');
+  await scheduledPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
+  if (await scheduledPage.locator('#schedule-status').textContent() !== '未启用') throw new Error('schedule should default to off');
+  if ((await scheduledPage.locator('#schedule-summary').textContent()).includes('每账号')) throw new Error('unconfigured schedule summary');
+  await scheduledPage.check('#schedule-enabled');
+  await scheduledPage.click('#schedule-save');
+  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-feedback').textContent.includes('请先在下方'));
+  if ((await scheduled.getState()).schedule.enabled) throw new Error('schedule enabled without targets');
+  await scheduledPage.selectOption('#model-select', 'codex/gpt-5.5');
+  await scheduledPage.selectOption('#effort-select', 'high');
+  await scheduledPage.fill('#run-count', '2');
+  await scheduledPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
+  await scheduledPage.fill('#schedule-interval', '6');
+  await scheduledPage.click('#schedule-save');
+  await waitFor(async () => (await scheduled.getState()).schedule.enabled === true);
+  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-feedback').textContent.includes('周期测试已启用'));
+  let scheduleState = await scheduled.getState();
+  const sixHours = 6 * 60 * 60 * 1000;
+  if (scheduleState.schedule.intervalHours !== 6 || scheduleState.schedule.nextRunAt !== scheduleClock.now + sixHours) throw new Error('schedule deadline saved incorrectly');
+  if (scheduleState.schedule.modelId !== 'codex/gpt-5.5' || scheduleState.schedule.effort !== 'high' || scheduleState.schedule.count !== 2) throw new Error('schedule snapshot not saved');
+  if (scheduleState.schedule.targets.join(',') !== 'codex/acct-a') throw new Error('schedule targets not saved');
+  if (scheduleState.runs.length !== 0 || scheduled.fake.chatCalls.length !== 0) throw new Error('schedule should not run before due');
+  const summary = await scheduledPage.locator('#schedule-summary').textContent();
+  if (!summary.includes('每 6 小时') || !summary.includes('Codex A') || !summary.includes('GPT-5.5') || !summary.includes('high') || !summary.includes('每账号 2 次')) throw new Error('unexpected schedule summary: ' + summary);
+  if (await scheduledPage.locator('#schedule-status').textContent() !== '已启用' || !(await scheduledPage.locator('#schedule-next').textContent()).includes('下次预计')) throw new Error('enabled schedule status missing');
+  scheduleClock.now += sixHours;
+  const cycle = await scheduled.svc.tickSchedule();
+  if (!cycle.ok || cycle.created !== 2) throw new Error('scheduled cycle did not enqueue: ' + JSON.stringify(cycle));
+  await scheduledPage.waitForFunction(() => document.querySelector('#run-total').textContent === '2');
+  await scheduledPage.waitForFunction(() => [...document.querySelectorAll('.run-item')].length === 2 && [...document.querySelectorAll('.run-item')].every((el) => el.textContent.includes('周期') && el.textContent.includes('待评分')));
+  scheduleState = await scheduled.getState();
+  if (scheduleState.runs.some((r) => r.source !== 'schedule' || r.reviewedAt !== null || r.reviewScore !== null)) throw new Error('periodic runs should await manual review');
+  if (scheduled.fake.adminCalls.length !== 0 || scheduleState.accounts.some((a) => a.score !== null || a.state !== 'schedulable')) throw new Error('periodic runs should not change accounts');
+  await scheduledPage.screenshot({ path: '.test-tmp/ui-schedule.png', fullPage: true });
+  await scheduledPage.locator('.run-item').first().getByRole('button', { name: '查看 / 评分' }).click();
+  await scheduledPage.locator('#review-panel').waitFor({ state: 'visible' });
+  const scheduledMeta = await scheduledPage.locator('#review-meta').textContent();
+  if (!scheduledMeta.includes('周期测试')) throw new Error('review missing periodic source');
+  await scheduledPage.locator('#review-close').click();
+  await scheduledPage.uncheck('#schedule-enabled');
+  if (!(await scheduledPage.locator('#schedule-save').textContent()).includes('停止周期测试')) throw new Error('stop label not shown');
+  await scheduledPage.click('#schedule-save');
+  await waitFor(async () => (await scheduled.getState()).schedule.enabled === false);
+  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-status').textContent === '未启用' && document.querySelector('#schedule-feedback').textContent.includes('周期测试已停止'));
+  scheduleState = await scheduled.getState();
+  if (scheduleState.schedule.nextRunAt !== null || scheduleState.runs.length !== 2 || scheduleState.runs.some((r) => r.status !== 'done')) throw new Error('disabling lost completed periodic results');
+  await scheduledPage.close();
+
   // Simulate the magpie web page.service proxy under a path prefix. Every
   // asset and API call must stay relative to the service URL.
   const prefix = '/magpie/_magpie/service/proxytoken';
@@ -364,7 +417,7 @@ try {
     await sub.close();
   } finally { await new Promise((resolve) => proxy.close(resolve)); }
 
-  console.log('UI smoke passed: key setup, configuration, matching accounts, batch, history, review, gate, threshold, responsive layout, live themes, sandbox, proxy.');
+  console.log('UI smoke passed: key setup, configuration, matching accounts, batch, history, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, timing, periodic schedule, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

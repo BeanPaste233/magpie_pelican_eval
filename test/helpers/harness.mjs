@@ -17,7 +17,7 @@ export async function waitFor(fn, { timeout = 5000, interval = 20 } = {}) {
   throw new Error('waitFor timed out; last=' + (last && last.message ? last.message : JSON.stringify(last)));
 }
 
-export async function makeHarness(t, { adminKey = 'test-admin-key', accounts, runTimeoutMs = 5000 } = {}) {
+export async function makeHarness(t, { adminKey = 'test-admin-key', accounts, runTimeoutMs = 5000, now, scheduleSweepMs } = {}) {
   const fake = await startFakeGateway({ accounts: accounts ?? sampleAccounts(), adminKey: 'test-admin-key' });
   // Some Bun builds could not mkdtemp under the OS temp directory; a
   // workspace-local scratch directory works under both Node and Bun.
@@ -26,7 +26,7 @@ export async function makeHarness(t, { adminKey = 'test-admin-key', accounts, ru
   const dataDir = await mkdtemp(path.join(root, 'pelican-eval-test-'));
   const env = adminKey ? { MAGPIE_PELICAN_ADMIN_KEY: adminKey } : {};
   const logs = [];
-  const svc = await createEvalService({ dataDir, port: 0, gatewayBase: fake.url, env, runTimeoutMs, log: (...a) => logs.push(a.join(' ')) });
+  const svc = await createEvalService({ dataDir, port: 0, gatewayBase: fake.url, env, runTimeoutMs, now, scheduleSweepMs, log: (...a) => logs.push(a.join(' ')) });
   await withTestPort((port) => svc.listen(port));
   const base = 'http://127.0.0.1:' + svc.port;
   const token = svc.token;

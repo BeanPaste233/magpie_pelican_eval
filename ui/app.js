@@ -58,6 +58,8 @@ const view = {
   refreshing: false,
   blind: false,
   creating: false,
+  scheduleDirty: false,
+  scheduleUnit: 'hours',
 };
 
 function node(tag, cls, text) {
@@ -377,8 +379,10 @@ function renderRuns() {
   for (const run of view.showAll ? runs : runs.slice(0, recent)) {
     const item = node('article', 'card run-item');
     const top = node('div', 'card-top');
-    top.append(node('h3', '', run.accountLabel || run.accountPin),
-      node('span', 'pill ' + statusTone(run), statusName(run)));
+    const runHeading = node('div', 'run-heading');
+    runHeading.append(node('h3', '', run.accountLabel || run.accountPin));
+    if (run.source === 'schedule') runHeading.append(node('span', 'pill neutral', '周期'));
+    top.append(runHeading, node('span', 'pill ' + statusTone(run), statusName(run)));
     const facts = node('div', 'facts');
     facts.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
     const timing = timingAssessment(run);
@@ -433,6 +437,7 @@ function renderReviewMetaSection() {
     meta.append(dt, dd);
   };
   add('账号', view.blind ? '匿名账号' : (run.accountLabel || run.accountPin));
+  add('来源', run.source === 'schedule' ? '周期测试' : '手动测试');
   add('服务商', run.provider);
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
@@ -696,6 +701,106 @@ async function saveTiming() {
   } finally { expectedInput.disabled = false; toleranceInput.disabled = false; }
 }
 
+function formatInterval(hours) {
+  return hours >= 24 && hours % 24 === 0 ? `${hours / 24} 天` : `${hours} 小时`;
+}
+
+function updateScheduleBounds() {
+  const unit = $('#schedule-unit').value;
+  const input = $('#schedule-interval');
+  input.min = unit === 'days' ? '1' : '6';
+  input.max = unit === 'days' ? '365' : '8760';
+}
+
+function updateScheduleButtonLabel() {
+  const checked = $('#schedule-enabled').checked;
+  const saved = Boolean(view.data?.schedule?.enabled);
+  $('#schedule-save').textContent = checked ? (saved ? '更新周期设置' : '保存并启用') : (saved ? '停止周期测试' : '保存周期设置');
+}
+
+function syncScheduleControls(schedule) {
+  $('#schedule-enabled').checked = schedule.enabled;
+  const wholeDays = schedule.intervalHours >= 24 && schedule.intervalHours % 24 === 0;
+  view.scheduleUnit = wholeDays ? 'days' : 'hours';
+  $('#schedule-unit').value = view.scheduleUnit;
+  $('#schedule-interval').value = String(wholeDays ? schedule.intervalHours / 24 : schedule.intervalHours);
+  updateScheduleBounds();
+  updateScheduleButtonLabel();
+}
+
+function renderSchedule() {
+  const schedule = view.data?.schedule;
+  if (!schedule) return;
+  const badge = $('#schedule-status');
+  badge.textContent = schedule.enabled ? '已启用' : '未启用';
+  badge.className = 'pill ' + (schedule.enabled ? 'ok' : 'neutral');
+  $('#schedule-next').textContent = schedule.enabled && schedule.nextRunAt ? `下次预计 ${formatTime(schedule.nextRunAt)}` : '';
+  const summary = $('#schedule-summary');
+  if (!schedule.targets.length || !schedule.modelId) {
+    summary.textContent = '尚未保存周期配置。请在下方勾选账号并选择模型、思考等级和次数，然后启用周期测试。';
+  } else {
+    const names = schedule.targets.map((pin) => {
+      const account = view.data.accounts.find((a) => a.pin === pin);
+      return account ? (account.label || account.pin) : pin + '（当前不可用）';
+    });
+    let modelName = schedule.modelId;
+    for (const account of view.data.accounts) {
+      const found = account.models.find((m) => m.id === schedule.modelId);
+      if (found?.name) { modelName = found.name; break; }
+    }
+    summary.textContent = `已保存配置：每 ${formatInterval(schedule.intervalHours)} · ${names.length} 个账号（${names.join('、')}） · ${modelName} / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
+  }
+  const notes = [];
+  if (schedule.lastRunAt) notes.push(`上次触发 ${formatTime(schedule.lastRunAt)}`);
+  if (!schedule.enabled && !schedule.lastRunAt && !schedule.lastError) notes.push('周期测试默认关闭，不会自行消耗账号额度。');
+  if (!schedule.enabled && schedule.lastRunAt) notes.push('已停止，不再创建新周期任务');
+  if (schedule.lastError) notes.push(`最近提示：${schedule.lastError}`);
+  $('#schedule-last').textContent = notes.join(' · ');
+  $('#schedule-last').className = 'help' + (schedule.lastError ? ' error-text' : '');
+  if (!view.scheduleDirty) syncScheduleControls(schedule);
+  updateScheduleButtonLabel();
+}
+
+async function saveSchedule() {
+  const button = $('#schedule-save');
+  const enabled = $('#schedule-enabled').checked;
+  const body = { enabled: false };
+  if (enabled) {
+    const intervalValue = $('#schedule-interval').valueAsNumber;
+    const intervalUnit = $('#schedule-unit').value;
+    const intervalHours = intervalUnit === 'days' ? intervalValue * 24 : intervalValue;
+    const validInterval = Number.isInteger(intervalValue) && (intervalUnit === 'days'
+      ? intervalValue >= 1 && intervalValue <= 365 : intervalValue >= 6 && intervalValue <= 8760);
+    if (!validInterval) {
+      setInline($('#schedule-feedback'), '测试周期须为 6–8760 小时的整数（按天设置时为 1–365 天）。', 'error');
+      return;
+    }
+    const modelId = $('#model-select').value;
+    const effort = $('#effort-select').value || null;
+    const count = $('#run-count').valueAsNumber;
+    const targets = [...view.selectedPins];
+    if (!targets.length) { setInline($('#schedule-feedback'), '请先在下方「账号状态」勾选参与周期测试的账号。', 'error'); return; }
+    if (!modelId) { setInline($('#schedule-feedback'), '请先选择周期测试使用的模型。', 'error'); return; }
+    if (!Number.isInteger(count) || count < 1 || count > 10) { setInline($('#schedule-feedback'), '每个账号的周期测试次数须为 1–10 的整数。', 'error'); return; }
+    Object.assign(body, { enabled: true, intervalHours, targets, modelId, effort, count });
+  }
+  button.disabled = true;
+  setInline($('#schedule-feedback'), enabled ? '正在保存周期设置…' : '正在停止周期测试…', '');
+  try {
+    const result = await api('/api/schedule', body);
+    view.data.schedule = result.schedule;
+    view.scheduleDirty = false;
+    syncScheduleControls(result.schedule);
+    renderSchedule();
+    const message = result.schedule.enabled
+      ? '周期测试已启用。到点后会自动创建待评分任务。'
+      : `周期测试已停止${result.cancelled ? `，已取消 ${result.cancelled} 个周期任务` : ''}。`;
+    setInline($('#schedule-feedback'), message, 'ok');
+    await refreshState();
+  } catch (error) { setInline($('#schedule-feedback'), error.message, 'error'); }
+  finally { button.disabled = false; }
+}
+
 function syncSettingInputs(data) {
   for (const [selector, value] of [['#concurrency-input', data.concurrency], ['#expected-seconds', data.expectedSeconds], ['#tolerance-seconds', data.toleranceSeconds]]) {
     const input = $(selector);
@@ -703,6 +808,7 @@ function syncSettingInputs(data) {
   }
   updateTimingHelp();
   updateStartButton();
+  renderSchedule();
 }
 
 async function restoreOwned(button) {
@@ -776,6 +882,12 @@ function bind() {
     if ($('#restore-owned').dataset.armed !== '1') setInline($('#restore-feedback'), '');
     setInline($('#execution-feedback'), '');
     if (!$('#expected-seconds').disabled && !$('#tolerance-seconds').disabled) setInline($('#timing-feedback'), '');
+    if (!$('#schedule-save').disabled) {
+      view.scheduleDirty = false;
+      if (view.data?.schedule) syncScheduleControls(view.data.schedule);
+      renderSchedule();
+      setInline($('#schedule-feedback'), '');
+    }
     await refreshState();
   });
   $('#admin-toggle').addEventListener('click', () => toggleAdmin($('#admin-fields').hidden));
@@ -798,6 +910,22 @@ function bind() {
   $('#concurrency-input').addEventListener('change', (event) => saveConcurrency(event.currentTarget));
   $('#expected-seconds').addEventListener('change', saveTiming);
   $('#tolerance-seconds').addEventListener('change', saveTiming);
+  const markScheduleDirty = () => { view.scheduleDirty = true; setInline($('#schedule-feedback'), ''); };
+  $('#schedule-enabled').addEventListener('change', () => { markScheduleDirty(); updateScheduleButtonLabel(); });
+  $('#schedule-interval').addEventListener('input', markScheduleDirty);
+  $('#schedule-unit').addEventListener('change', (event) => {
+    const next = event.currentTarget.value;
+    const raw = $('#schedule-interval').valueAsNumber;
+    if (Number.isInteger(raw) && raw > 0) {
+      const hours = view.scheduleUnit === 'days' ? raw * 24 : raw;
+      $('#schedule-interval').value = String(next === 'days' ? Math.max(1, Math.round(hours / 24)) : Math.min(8760, Math.max(6, hours)));
+    }
+    view.scheduleUnit = next;
+    updateScheduleBounds();
+    markScheduleDirty();
+    updateScheduleButtonLabel();
+  });
+  $('#schedule-save').addEventListener('click', saveSchedule);
   const threshold = $('#threshold-input');
   const range = $('#threshold-range');
   function editThreshold(event) {

@@ -82,6 +82,25 @@ magpie gateway-key admin &lt;id&gt; local</pre>
     <p id="threshold-feedback" class="inline-status" role="status"></p>
   </section>
 
+  <section id="schedule-config" class="card schedule-card" aria-labelledby="schedule-heading">
+    <div class="section-head">
+      <div class="heading">
+        <h2 id="schedule-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>周期测试</h2>
+        <span id="schedule-status" class="pill neutral">未启用</span>
+        <span id="schedule-next" class="help"></span>
+      </div>
+    </div>
+    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，结果只进入「待评分」，不会自动改分或开关账号。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。</p>
+    <div class="schedule-controls">
+      <label class="check-line schedule-enabled"><input type="checkbox" id="schedule-enabled">启用周期测试</label>
+      <label class="field"><span>测试周期（每隔）</span><div class="interval-controls"><input id="schedule-interval" type="number" min="6" max="8760" step="1" value="12" inputmode="numeric"><select id="schedule-unit" aria-label="周期单位"><option value="hours">小时</option><option value="days">天</option></select></div></label>
+      <button id="schedule-save" class="btn primary" type="button">保存并启用</button>
+    </div>
+    <p id="schedule-summary" class="schedule-summary"></p>
+    <p id="schedule-last" class="help"></p>
+    <p id="schedule-feedback" class="inline-status" role="status"></p>
+  </section>
+
   <section id="results" class="collection" aria-labelledby="results-heading">
     <div class="section-head">
       <div class="heading">
