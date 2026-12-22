@@ -298,6 +298,42 @@ async function reapplyAccount(pin, button) {
   } finally { button.disabled = false; }
 }
 
+function formatElapsed(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+}
+
+function progressText(run) {
+  if (run.status === 'queued') return '等待执行';
+  if (run.status !== 'running') return '';
+  const p = run.progress;
+  const elapsed = formatElapsed(Date.now() - (run.startedAt || run.createdAt || Date.now()));
+  if (!p || !p.dispatchedAt) return `正在启动请求 · 已用时 ${elapsed}`;
+  const route = p.route;
+  const chars = p.contentChars || 0;
+  const thinking = p.reasoningChars || 0;
+  if (chars > 0 && route?.done) return `模型响应已结束，正在保存 · 输出 ${chars} 字符`;
+  if (chars > 0) return `正在接收输出 · ${chars} 字符 · 已用时 ${elapsed}`;
+  if (thinking > 0) return `模型思考中 · 已接收 ${thinking} 字符思考 · 已用时 ${elapsed}`;
+  if (route?.done) return route.failure ? `Magpie 本次尝试失败，正在返回错误 · 已用时 ${elapsed}` : 'Magpie 本次响应已结束，等待插件接收';
+  if (route?.failure) return `Magpie 本次尝试失败，正在返回错误 · 已用时 ${elapsed}`;
+  if (route) return `已路由至 ${route.model || run.model}${route.effort ? ' · ' + route.effort : ''} · 等待模型首字 · 已用时 ${elapsed}`;
+  if (p.headersAt) return `Magpie 已开始响应 · 等待模型输出 · 已用时 ${elapsed}`;
+  if (p.events > 0) return `Magpie 已建立流式响应 · 等待模型输出 · 已用时 ${elapsed}`;
+  const status = p.routeStatus === 'unsupported' ? '已发送请求，等待模型响应'
+    : p.routeStatus === 'unavailable' ? '暂时未能读取 Magpie 路由状态，请求仍在等待'
+    : '已发送请求，等待 Magpie 返回路由状态';
+  return `${status} · 已用时 ${elapsed}`;
+}
+
+function updateRunProgress() {
+  for (const el of document.querySelectorAll('.run-progress')) {
+    const run = view.data?.runs.find((r) => r.id === el.dataset.runId);
+    el.textContent = run ? progressText(run) : '';
+    el.title = run?.progress?.route?.failure || '';
+  }
+}
+
 function renderRuns() {
   const list = $('#runs-list');
   const runs = view.data.runs;
@@ -323,8 +359,14 @@ function renderRuns() {
     const facts = node('div', 'facts');
     facts.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
     facts.title = run.model;
+    const busy = run.status === 'queued' || run.status === 'running';
+    if (busy) {
+      const progress = node('p', 'run-progress' + (run.status === 'running' ? ' active' : ''));
+      progress.dataset.runId = run.id;
+      progress.setAttribute('role', 'status');
+      item.append(top, facts, progress);
+    } else item.append(top, facts);
     const meta = node('div', 'run-meta');
-    if (run.status === 'running') meta.append(node('span', '', `已接收 ${run.contentChars} 字符`));
     if (run.durationMs != null) meta.append(node('span', '', formatDuration(run.durationMs)));
     if (run.usage) {
       const usage = node('span', '', run.usage.total != null ? run.usage.total + ' tokens' : usageText(run.usage));
@@ -332,10 +374,9 @@ function renderRuns() {
       meta.append(usage);
     }
     if (run.error) meta.append(node('span', 'error-text', run.error));
-    item.append(top, facts, meta);
+    if (meta.childNodes.length) item.append(meta);
     const foot = node('div', 'card-foot');
     foot.append(node('span', '', formatTime(run.createdAt)));
-    const busy = run.status === 'queued' || run.status === 'running';
     const btn = node('button', 'btn small' + (run.status === 'done' ? ' tinted' : ''),
       busy ? '取消' : run.status === 'done' ? '查看 / 评分' : '查看');
     btn.addEventListener('click', () => busy ? cancelRun(run.id, btn) : loadRun(run.id));
@@ -343,6 +384,7 @@ function renderRuns() {
     item.append(foot);
     list.append(item);
   }
+  updateRunProgress();
 }
 
 async function cancelRun(id, button) {
@@ -684,6 +726,9 @@ async function init() {
   }
   await refreshState();
   setInterval(refreshState, 2000);
+  setInterval(() => {
+    if (view.data?.runs.some((r) => r.status === 'queued' || r.status === 'running')) updateRunProgress();
+  }, 1000);
 }
 
 init().catch((error) => showNotice('初始化失败：' + (error && error.message ? error.message : error)));

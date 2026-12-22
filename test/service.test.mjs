@@ -306,3 +306,74 @@ test('a running test can be cancelled and cannot then be scored', async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(h.fake.adminCalls.length, 0);
 });
+
+test('live routing and reasoning progress appear before the first visible token', async (t) => {
+  const h = await makeHarness(t);
+  let releaseReasoning, releaseContent;
+  const reasoningGate = new Promise((resolve) => { releaseReasoning = resolve; });
+  const contentGate = new Promise((resolve) => { releaseContent = resolve; });
+  t.after(() => { releaseReasoning(); releaseContent(); });
+  let routed = false;
+  let routeSessions = [];
+  h.fake.setChatHandler(async (call, res) => {
+    routed = true;
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex', 'x-magpie-model': 'codex/gpt-5.5' });
+    res.write(': waiting for the model\n\n');
+    await reasoningGate;
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: '先想一想' } }] }) + '\n\n');
+    await contentGate;
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '完成' }, finish_reason: 'stop' }] }) + '\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  h.fake.setRouteHandler((req, res, url) => {
+    const session = url.searchParams.get('session') || '';
+    if (session) routeSessions.push(session);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      session, seq: 3,
+      route: routed ? {
+        id: 42, asked: 'codex/gpt-5.5', model: 'codex/gpt-5.5', effort: 'high', done: false,
+        tries: [{ model: 'codex/gpt-5.5', effort: 'high', who: 'private@example.com', name: 'Codex', kind: 'account', done: false }],
+      } : null,
+    }));
+  });
+  const created = await h.call('/api/runs', { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'high', count: 1 });
+  const id = created.runIds[0];
+  let state = await waitFor(async () => {
+    const snapshot = await h.getState();
+    return snapshot.runs.find((r) => r.id === id)?.progress?.route ? snapshot : null;
+  });
+  let run = state.runs.find((r) => r.id === id);
+  assert.equal(run.status, 'running');
+  assert.equal(run.progress.routeStatus, 'available');
+  assert.equal(run.progress.route.model, 'codex/gpt-5.5');
+  assert.equal(run.progress.route.effort, 'high');
+  assert.equal(run.progress.route.done, false);
+  assert.ok(run.progress.dispatchedAt > 0);
+  assert.ok(run.progress.headersAt > 0);
+  assert.equal(JSON.stringify(run.progress).includes('private@example.com'), false);
+  assert.equal(JSON.stringify(run.progress).includes('who'), false);
+  // The session is ours and matches the request header; no unrelated route query is sent.
+  assert.ok(routeSessions.length > 0 && routeSessions.every((session) => session.startsWith('pelican-eval/')));
+  assert.equal(h.fake.chatCalls[0].headers['x-magpie-session'], routeSessions[0]);
+  releaseReasoning();
+  state = await waitFor(async () => {
+    const snapshot = await h.getState();
+    return snapshot.runs.find((r) => r.id === id)?.progress?.reasoningChars === 4 ? snapshot : null;
+  });
+  run = state.runs.find((r) => r.id === id);
+  assert.equal(run.status, 'running');
+  assert.equal(run.progress.contentChars, 0);
+  assert.ok(run.progress.events > 0);
+  assert.ok(run.progress.lastEventAt > 0);
+  releaseContent();
+  const finished = await h.waitRun(id);
+  assert.equal(finished.status, 'done');
+  assert.equal(finished.progress, null);
+  const full = await h.call('/api/runs/' + id);
+  assert.equal(full.content, '完成');
+  assert.equal(full.reasoningChars, 4);
+  assert.match(h.logs.join('\n'), /run started/);
+  assert.match(h.logs.join('\n'), /run done/);
+});

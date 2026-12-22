@@ -213,6 +213,49 @@ try {
   if (await sandbox.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor !== 'rgb(244, 244, 246)')) throw new Error('stale theme after returning');
   await parent.close();
 
+  // A reasoning model may think for a long time before its first visible token.
+  const slow = await makeHarness(t);
+  let releaseThinking, releaseAnswer;
+  const thinkingGate = new Promise((resolve) => { releaseThinking = resolve; });
+  const answerGate = new Promise((resolve) => { releaseAnswer = resolve; });
+  t.after(() => { releaseThinking(); releaseAnswer(); });
+  let routedNow = false;
+  slow.fake.setChatHandler(async (call, res) => {
+    routedNow = true;
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex', 'x-magpie-model': 'codex/gpt-5.5' });
+    res.write(': waiting for the model\n\n');
+    await thinkingGate;
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: '正在思考' } }] }) + '\n\n');
+    await answerGate;
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '模拟回答' }, finish_reason: 'stop' }] }) + '\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  slow.fake.setRouteHandler((req, res, url) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ session: url.searchParams.get('session'), seq: 2, route: routedNow ? {
+      id: 8, asked: 'codex/gpt-5.5', model: 'codex/gpt-5.5', effort: 'high', ttft_ms: 0, done: false,
+      tries: [{ model: 'codex/gpt-5.5', effort: 'high', done: false, who: 'private@example.com' }],
+    } : null }));
+  });
+  const slowPage = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  slowPage.setDefaultTimeout(8000);
+  await slowPage.goto(slow.base + '/?theme=light');
+  await slowPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
+  await slowPage.click('#start-btn');
+  await slowPage.waitForFunction(() => document.querySelector('.run-progress')?.textContent.includes('已路由至 codex/gpt-5.5'));
+  const routedText = await slowPage.locator('.run-progress').textContent();
+  if (!routedText.includes('等待模型首字') || !routedText.includes('已用时')) throw new Error('missing routed progress: ' + routedText);
+  if (await slowPage.locator('.run-progress').textContent().then((x) => x.includes('private@example.com'))) throw new Error('leaked route identity');
+  releaseThinking();
+  await slowPage.waitForFunction(() => document.querySelector('.run-progress')?.textContent.includes('模型思考中'));
+  await slowPage.screenshot({ path: '.test-tmp/ui-progress.png' });
+  if (await slowPage.getByRole('button', { name: '查看 / 评分' }).count()) throw new Error('run finished before visible output');
+  releaseAnswer();
+  await slowPage.waitForFunction(() => document.querySelector('#runs-list')?.textContent.includes('待评分'));
+  if (await slowPage.locator('.run-progress').count()) throw new Error('progress not cleared after completion');
+  await slowPage.close();
+
   // Simulate the magpie web page.service proxy under a path prefix. Every
   // asset and API call must stay relative to the service URL.
   const prefix = '/magpie/_magpie/service/proxytoken';

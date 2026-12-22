@@ -20,14 +20,23 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
     chatCalls: [],
     adminCalls: [],
     adminAttempts: [],
+    routeCalls: [],
   };
   let chatHandler = null;
+  let routeHandler = null;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     try {
       if (req.method === 'GET' && url.pathname === '/v1/magpie/accounts') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ object: 'list', data: state.accounts }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/magpie/route') {
+        state.routeCalls.push({ session: url.searchParams.get('session') || '', at: Date.now() });
+        if (routeHandler) { await routeHandler(req, res, url); return; }
+        res.writeHead(404, {'content-type': 'application/json'});
+        res.end(JSON.stringify({ error: 'not found' }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
@@ -109,6 +118,8 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
       account.on = Boolean(on);
     },
     setChatHandler(fn) { chatHandler = fn; },
+    setRouteHandler(fn) { routeHandler = fn; },
+    get routeCalls() { return state.routeCalls; },
     async close() {
       await new Promise((resolve) => server.close(() => resolve()));
     },
