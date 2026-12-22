@@ -63,7 +63,7 @@ try {
   let mainRun = mainState.runs.find((r) => r.id === mainState.runs[0].id);
   if (mainRun.reviewScore !== 0 || mainRun.reviewSource !== 'timing' || mainRun.reviewState !== 'degraded') throw new Error('automatic timing failure missing');
   if (h.fake.adminCalls.length !== 1 || h.fake.adminCalls[0].action !== 'off' || h.fake.account('codex/acct-a').on !== false) throw new Error('automatic timing failure did not stop scheduling');
-  await page.locator('#runs-list .run-item').first().getByRole('button', { name: '查看 / 评分' }).click();
+  await page.locator('#runs-list .result-entry').first().getByRole('button', { name: '查看 / 评分' }).click();
   await page.waitForSelector('#review-panel:not([hidden])');
   await page.waitForFunction(() => document.querySelector('#review-preview')?.srcdoc?.includes('<svg'));
   if (await page.inputValue('#score-number') !== '0') throw new Error('failed timing run should default to zero');
@@ -118,7 +118,7 @@ try {
   if ((await h.getState()).threshold !== 70) throw new Error('threshold not persisted');
   await page.check('#select-all');
   await page.click('#start-btn');
-  await page.waitForFunction(() => document.querySelector('#run-total').textContent === '3' && [...document.querySelectorAll('.run-item')].filter((el) => el.textContent.includes('已评分 · 0 分')).length >= 2);
+  await page.waitForFunction(() => document.querySelector('#run-total').textContent === '2' && [...document.querySelectorAll('.result-entry .result-main')].filter((el) => el.textContent.includes('已评分 · 0 分')).length === 2);
   if (h.fake.chatCalls.length !== 3) throw new Error('batch did not run on both matched accounts');
   await page.click('#refresh');
   await waitFor(async () => { const s = await h.getState(); return s.runs.length === 3 && s.runs.every((r) => r.status === 'done') && s.runs.filter((r) => r.reviewScore === 0).length === 2 && s.runs.some((r) => r.reviewScore === 90 && r.reviewSource === 'manual'); });
@@ -129,16 +129,21 @@ try {
     if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('horizontal overflow at ' + width);
     if (width === 390) await page.screenshot({ path: '.test-tmp/ui-mobile.png', fullPage: true });
   }
-  await page.locator('.run-item button').first().click();
+  await page.locator('.result-entry .result-main .result-action button').first().click();
   await page.frameLocator('#review-preview').locator('svg circle').waitFor();
   if (await page.locator('#review-panel').evaluate((el) => el.scrollWidth > el.clientWidth)) throw new Error('mobile dialog overflow');
   await page.click('#review-close');
   await page.check('#select-all');
   await page.click('#start-btn');
+  if (await page.locator('.result-entry').count() !== 2) throw new Error('results should be grouped into account entries');
+  if (await page.locator('.history-run').count() !== 0) throw new Error('history should start collapsed');
+  await page.locator('.result-entry').first().locator('.history-toggle').click();
+  if (await page.locator('.history-run').count() !== 2) throw new Error('one account should expand only its own two older runs');
   await page.click('#toggle-runs');
-  if (await page.locator('.run-item').count() !== 5) throw new Error('history was not expanded');
+  if (await page.locator('.history-run').count() !== 3 || (await page.getAttribute('#toggle-runs', 'aria-expanded')) !== 'true') throw new Error('expand all history failed');
   await page.click('#toggle-runs');
-  if (await page.locator('.run-item').count() !== 3) throw new Error('history was not collapsed');
+  if (await page.locator('.history-run').count() !== 0) throw new Error('collapse all history failed');
+  if (await page.locator('.result-entry').count() !== 2) throw new Error('account entries changed after history toggles');
   if (errors.length) throw new Error('browser console errors: ' + errors.join(' | '));
 
   // A fresh installation has no key, no test history and may have no accounts.
@@ -324,7 +329,7 @@ try {
   if (parallelStarted !== 2) throw new Error('requests did not run concurrently');
   await new Promise((resolve) => setTimeout(resolve, 1200));
   for (const release of releaseParallel.splice(0)) release();
-  await parallelPage.waitForFunction(() => [...document.querySelectorAll('.run-item .pill')].filter((el) => el.textContent === '耗时合格 · 默认60分').length === 2 && [...document.querySelectorAll('.run-item .pill')].filter((el) => el.textContent === '已评分 · 60 分').length === 2);
+  await parallelPage.waitForFunction(() => [...document.querySelectorAll('.result-entry .pill')].filter((el) => el.textContent === '耗时合格 · 默认60分').length === 2 && [...document.querySelectorAll('.result-entry .pill')].filter((el) => el.textContent === '已评分 · 60 分').length === 2);
   let parallelState = await parallel.getState();
   if (parallelState.minSeconds !== 1 || parallelState.maxSeconds !== 3) throw new Error('min/max limits not persisted');
   if (parallel.fake.adminCalls.length !== 0 || parallelState.runs.some((r) => r.reviewSource !== 'timing' || r.reviewScore !== 60)) throw new Error('passing durations should auto score 60');
@@ -336,7 +341,7 @@ try {
   await parallelPage.waitForFunction(() => document.querySelector('#timing-feedback').textContent === '');
   if ((await parallel.getState()).minSeconds !== 1 || await parallelPage.inputValue('#min-seconds') !== '1') throw new Error('refresh should restore saved timing limits after invalid input');
   await parallelPage.screenshot({ path: '.test-tmp/ui-concurrency-timing.png' });
-  await parallelPage.locator('.run-item').filter({ hasText: '耗时合格 · 默认60分' }).first().getByRole('button', { name: '查看 / 评分' }).click();
+  await parallelPage.locator('.result-entry').filter({ hasText: '耗时合格 · 默认60分' }).first().getByRole('button', { name: '查看 / 评分' }).click();
   await parallelPage.locator('#review-panel').waitFor({ state: 'visible' });
   if (!(await parallelPage.locator('#review-meta').textContent()).includes('默认评 60 分')) throw new Error('review missing automatic pass reason');
   if (await parallelPage.inputValue('#score-number') !== '60') throw new Error('automatic pass should prefill 60');
@@ -376,13 +381,19 @@ try {
   scheduleClock.now += oneHour;
   const cycle = await scheduled.svc.tickSchedule();
   if (!cycle.ok || cycle.created !== 2) throw new Error('scheduled cycle did not enqueue: ' + JSON.stringify(cycle));
-  await scheduledPage.waitForFunction(() => document.querySelector('#run-total').textContent === '2');
-  await scheduledPage.waitForFunction(() => [...document.querySelectorAll('.run-item')].length === 2 && [...document.querySelectorAll('.run-item')].every((el) => el.textContent.includes('周期') && el.textContent.includes('已评分 · 60 分') && el.textContent.includes('耗时合格 · 默认60分')));
+  await scheduledPage.waitForFunction(() => document.querySelector('#run-total').textContent === '1' && document.querySelector('#run-summary').textContent.includes('2 条记录'));
+  await scheduledPage.waitForFunction(() => {
+    const entries = [...document.querySelectorAll('.result-entry')];
+    const main = entries[0]?.querySelector('.result-main');
+    const toggle = entries[0]?.querySelector('.history-toggle');
+    return entries.length === 1 && main?.textContent.includes('周期') && main?.textContent.includes('已评分 · 60 分') && main?.textContent.includes('耗时合格 · 默认60分') && toggle?.textContent.includes('历史记录 1 条');
+  });
+  if (await scheduledPage.locator('.history-run').count() !== 0) throw new Error('older periodic run should start collapsed inside the account entry');
   scheduleState = await scheduled.getState();
   if (scheduleState.runs.some((r) => r.source !== 'schedule' || r.reviewSource !== 'timing' || r.reviewScore !== 60 || !r.reviewedAt)) throw new Error('periodic runs should receive normal automatic timing scores');
   if (scheduled.fake.adminCalls.length !== 0 || scheduleState.accounts.filter((a) => a.score !== null).some((a) => a.score !== 60 || a.state !== 'schedulable' || !a.on)) throw new Error('passing periodic runs should keep accounts schedulable');
   await scheduledPage.screenshot({ path: '.test-tmp/ui-schedule.png', fullPage: true });
-  await scheduledPage.locator('.run-item').first().getByRole('button', { name: '查看 / 评分' }).click();
+  await scheduledPage.locator('.result-entry .result-main').first().getByRole('button', { name: '查看 / 评分' }).click();
   await scheduledPage.locator('#review-panel').waitFor({ state: 'visible' });
   const scheduledMeta = await scheduledPage.locator('#review-meta').textContent();
   if (!scheduledMeta.includes('周期测试') || !scheduledMeta.includes('默认评 60 分')) throw new Error('review missing periodic source or automatic score reason');
@@ -429,7 +440,7 @@ try {
   await limitedPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
   await limitedPage.click('#start-btn');
   await limitedPage.waitForFunction(() => {
-    const run = document.querySelector('.run-item');
+    const run = document.querySelector('.result-entry .result-main');
     const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
     return run?.textContent.includes('限额') && account?.querySelector('.account-badges .pill.warn')?.textContent === '限额';
   });
@@ -441,7 +452,7 @@ try {
   const limitedAccount = limitedState.accounts.find((a) => a.pin === 'codex/acct-a');
   if (!limitedAccount.rateLimited || limitedAccount.on !== true || limitedAccount.state !== 'schedulable') throw new Error('limited account marker missing or wrongly degraded');
   await limitedPage.screenshot({ path: '.test-tmp/ui-rate-limit.png', fullPage: true });
-  await limitedPage.locator('.run-item').first().getByRole('button', { name: '查看' }).click();
+  await limitedPage.locator('.result-entry .result-main').first().getByRole('button', { name: '查看' }).click();
   await limitedPage.locator('#review-panel').waitFor({ state: 'visible' });
   if (await limitedPage.locator('#review-title').textContent() !== '账号限额') throw new Error('limited review title missing');
   const limitedModal = await limitedPage.locator('#review-panel').textContent();
@@ -450,7 +461,7 @@ try {
   await limitedPage.click('#start-btn');
   await limitedPage.waitForFunction(() => {
     const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
-    return document.querySelectorAll('.run-item').length === 2 && document.querySelector('.run-item')?.textContent.includes('已评分 · 60 分') && !account?.querySelector('.account-badges .pill.warn');
+    return document.querySelectorAll('.result-entry').length === 1 && document.querySelector('#run-total').textContent === '1' && document.querySelector('.result-entry .result-main')?.textContent.includes('已评分 · 60 分') && document.querySelector('.result-entry .history-toggle')?.textContent.includes('历史记录 1 条') && !account?.querySelector('.account-badges .pill.warn');
   });
   if ((await limited.getState()).accounts.find((a) => a.pin === 'codex/acct-a').rateLimited !== false) throw new Error('successful retest should clear limited marker');
   await limitedPage.close();
@@ -495,7 +506,7 @@ try {
       await shot.check('#select-all');
       await shot.click('#start-btn');
       await shot.waitForFunction(() => {
-        const items = [...document.querySelectorAll('.run-item')];
+        const items = [...document.querySelectorAll('.result-entry .result-main')];
         return items.length === 2 && items.every((el) => el.textContent.includes('已评分 · 60 分') && el.textContent.includes('耗时合格 · 默认60分'));
       });
       await shot.click('#refresh');
@@ -505,7 +516,7 @@ try {
     }
   }
 
-  console.log('UI smoke passed: key setup, configuration, matching accounts, batch, history, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
+  console.log('UI smoke passed: key setup, configuration, matching accounts, account entries, per-account history, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

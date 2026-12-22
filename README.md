@@ -1,12 +1,12 @@
 # 鹈鹕测评 · Pelican Eval
 
-在 Magpie 里用同一道「鹈鹕骑自行车」绘图题对比多个 ChatGPT 订阅账号。查看模型输出、手动打分，再决定是否让 Magpie 根据分数切换账号的调度状态。
+在 Magpie 里用同一道「鹈鹕骑自行车」绘图题对比多个 ChatGPT 订阅账号。结果按账号条目展示；查看模型输出、自动计时评分与人工复评，再决定是否让 Magpie 根据分数切换账号的调度状态。
 
 **Pelican Eval** is a Magpie page plugin for comparing ChatGPT subscriptions. Run the same drawing task on several accounts, inspect the rendered HTML, and score each response. Account routing is optional and requires a local admin key.
 
 | 浅色主题 | 深色主题 |
 | --- | --- |
-| [![浅色主题下的测试配置、结果和账号卡片](docs/screenshots/ui-smoke.png)](docs/screenshots/ui-smoke.png) | [![深色主题下的测试配置、结果和账号卡片](docs/screenshots/ui-dark.png)](docs/screenshots/ui-dark.png) |
+| [![浅色主题下的测试配置、按账号结果条目和账号卡片](docs/screenshots/ui-smoke.png)](docs/screenshots/ui-smoke.png) | [![深色主题下的测试配置、按账号结果条目和账号卡片](docs/screenshots/ui-dark.png)](docs/screenshots/ui-dark.png) |
 
 截图使用模拟网关和示例账号。页面跟随 Magpie 的主题和强调色，切换时保留勾选项和未保存的评分。生成截图的模拟响应只有毫秒级耗时，因此演示截图把门限设为 0–30 秒；实际默认合格范围为 60–120 秒，可在顶部修改。
 
@@ -17,7 +17,8 @@
 - **评分阈值**　默认 60 分及以上为可调度；范围外自动 0 分固定降智，不会因调低评分阈值而恢复。通过时间门限的默认 60 分按正常评分规则受阈值影响，可人工重新评分或手动覆盖状态。
 - **限额标记**　请求触发 Magpie 限额（如 429、额度/用量上限）时，任务只显示「限额」，不返回原始 JSON 错误；账号状态区额外显示「限额」，原有可调度状态保留，不自动关闭账号。周期测试默认跳过限额账号：生成周期批次时过滤，且每个排队周期任务在真正发出请求前再次检查，期间被标记为限额的任务直接取消，不请求网关、不消耗额度。手动复测成功一次后清除标记；Magpie 提供 Retry-After 时到期自动清除。
 - **人工评审**　分数为 0–100 的整数。插件不自动判图。无管理密钥也可测试、评分和保存记录。
-- **实时进度**　运行中的卡片显示已用时间、Magpie 路由阶段、模型思考或输出字符数；在第一个可见字符出现前也能看到是否已到达网关。路由状态查询不阻塞测试，旧版 Magpie 会自动回退到字符进度。
+- **实时进度**　运行中的条目显示已用时间、Magpie 路由阶段、模型思考或输出字符数；在第一个可见字符出现前也能看到是否已到达网关。路由状态查询不阻塞测试，旧版 Magpie 会自动回退到字符进度。
+- **按账号结果条目**　测试结果区每个账号一条记录，按账号列表顺序排列。条目默认展示该账号最近一次测试的状态、评分、耗时判定、模型/思考等级、耗时/用量和时间，并可直接查看、评分或取消。同一账号的较早记录收在该条目的「历史记录」中，按需单独展开；右上角可一次展开或收起全部账号历史。评分和调度联动仍针对具体某一次测试。
 - **调度影响**　启用联动后，低分可能将账号从整个 Magpie 网关的普通调度中移除。请保留至少一个可用账号。
 
 ## 安装
@@ -43,7 +44,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.5.1.tgz
+PKG=magpie-pelican-eval-0.6.0.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -90,7 +91,7 @@ magpie gateway-key admin KEY_ID local
 4. 在「测试时间门限」设置最短和最长合格时间（秒，含边界），修改后自动保存。默认 60–120 秒。完成后耗时在范围内默认 60 分；超限自动 0 分、降智并停止该账号调度。修改门限只影响之后完成的测试，不会追溯修改已有成绩。
 5. 需要自动复测时，在「周期测试」勾选「启用周期测试」，设置每隔多少分钟、小时或天（最短 1 分钟、最长 365 天），再点「保存并启用」。保存时使用**当前下方已勾选的账号、顶部模型/思考等级/次数**作为该周期的固定配置；之后为手动测试更改勾选不会改变已保存周期，需再点「更新周期设置」。周期面板会显示目标、配置及下次预计运行时间。
 6. 点「前往账号」到「账号状态」，勾选一个或多个账号，或用「全选匹配账号」。核对总请求数、并发上限和额度提示后点「开始测试」。手动测试与周期任务共用并发槽位；每个周期都会消耗真实账号额度。
-7. 「测试结果」默认显示最近三条，点「展开全部」查看其余记录。运行中可见路由阶段、思考与输出进度；完成后自动按时间门限评分。点「查看 / 评分」可查看预览、原始回答、耗时判定，并可人工填写分数与备注，再点「保存评分并应用」。成功后卡片显示新的评分和耗时判定；周期任务标注「周期」，同样按相同规则自动评分，可人工复评。
+7. 「测试结果」按账号条目展示：每个账号显示最近一次测试，较早成绩收在条目内的「历史记录」，点开可分别查看、评分或取消；右上角的「展开全部历史 / 收起全部历史」控制所有账号。运行中可见路由阶段、思考与输出进度；完成后自动按时间门限评分。点「查看 / 评分」可查看预览、原始回答、耗时判定，并可人工填写分数与备注，再点「保存评分并应用」。成功后条目显示新的评分和耗时判定；周期任务标注「周期」，同样按相同规则自动评分，可人工复评。
 8. 账号卡片会显示调度状态、评分和 Magpie 的 On/Off 开关。联动失败可重试，手动重新开启的账号需点「重新应用」才会再次关闭。
 9. 停用或卸载前，如看到「由本插件关闭」，先点「恢复本插件关闭的账号」。插件停用或卸载后**不会自动**打开这些账号。
 
@@ -134,7 +135,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.5.1.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.6.0.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)

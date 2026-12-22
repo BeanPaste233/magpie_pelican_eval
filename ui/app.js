@@ -51,7 +51,7 @@ const view = {
   selectedRunId: null,
   selectedRun: null,
   accountsSig: '',
-  showAll: false,
+  expandedAccounts: new Set(),
   adminSource: undefined,
   runsSig: '',
   thresholdShown: null,
@@ -375,66 +375,148 @@ function updateRunProgress() {
   }
 }
 
+function actionButton(run) {
+  const busy = run.status === 'queued' || run.status === 'running';
+  const btn = node('button', 'btn small' + (run.status === 'done' ? ' tinted' : ''),
+    busy ? '取消' : run.status === 'done' ? '查看 / 评分' : '查看');
+  btn.addEventListener('click', () => busy ? cancelRun(run.id, btn) : loadRun(run.id));
+  return btn;
+}
+
+function timingBadge(run) {
+  const timing = timingAssessment(run);
+  if (!timing) return null;
+  const badge = node('span', 'pill ' + timing.tone, timing.label);
+  badge.title = timing.reason;
+  return badge;
+}
+
+function runProgressLine(run) {
+  const progress = node('p', 'run-progress' + (run.status === 'running' ? ' active' : ''));
+  progress.dataset.runId = run.id;
+  progress.setAttribute('role', 'status');
+  return progress;
+}
+
+function buildHistoryRow(run) {
+  const row = node('div', 'history-run');
+  row.dataset.runId = run.id;
+  const info = node('div', 'history-info');
+  const head = node('div', 'history-headline');
+  head.append(node('span', 'history-time', formatTime(run.createdAt)),
+    node('span', 'pill ' + statusTone(run), statusName(run)));
+  if (run.source === 'schedule') head.append(node('span', 'pill neutral', '周期'));
+  const timing = timingBadge(run);
+  if (timing) head.append(timing);
+  info.append(head);
+  const detail = node('div', 'history-detail');
+  detail.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
+  const parts = [];
+  if (run.durationMs != null) parts.push(formatDuration(run.durationMs));
+  if (run.usage?.total != null) parts.push(run.usage.total + ' tokens');
+  if (parts.length) detail.append(node('span', 'result-meta', parts.join(' · ')));
+  detail.title = run.model;
+  info.append(detail);
+  const busy = run.status === 'queued' || run.status === 'running';
+  if (busy) info.append(runProgressLine(run));
+  if (run.error && run.failureKind !== 'rate_limit') info.append(node('p', 'result-error error-text', run.error));
+  row.append(info, actionButton(run));
+  return row;
+}
+
 function renderRuns() {
   const list = $('#runs-list');
   const runs = view.data.runs;
+  const groups = new Map();
+  for (const run of runs) {
+    if (!groups.has(run.accountPin)) groups.set(run.accountPin, []);
+    groups.get(run.accountPin).push(run);
+  }
+  const accountOrder = (view.data.accounts || []).map((a) => a.pin);
+  const ordered = [...new Set([...accountOrder, ...groups.keys()])]
+    .map((pin) => ({ pin, account: view.data.accounts.find((a) => a.pin === pin) || null, runs: groups.get(pin) || [] }))
+    .filter((group) => group.runs.length);
   const pending = runs.filter((r) => r.status === 'done' && !r.reviewedAt).length;
   const active = runs.filter((r) => r.status === 'queued' || r.status === 'running').length;
-  $('#run-total').textContent = runs.length;
-  $('#run-summary').textContent = [active && `${active} 项进行中`, pending && `${pending} 项待评分`].filter(Boolean).join(' · ');
+  $('#run-total').textContent = ordered.length;
+  $('#run-total').title = `${ordered.length} 个账号，共 ${runs.length} 条测试记录`;
+  $('#run-summary').textContent = [`${runs.length} 条记录`, active && `${active} 项进行中`, pending && `${pending} 项待评分`].filter(Boolean).join(' · ');
   const toggle = $('#toggle-runs');
-  const recent = 3;
-  toggle.hidden = runs.length <= recent;
-  toggle.textContent = view.showAll ? '收起' : '展开全部';
-  toggle.setAttribute('aria-expanded', String(view.showAll));
+  const historyGroups = ordered.filter((group) => group.runs.length > 1);
+  const allExpanded = historyGroups.length > 0 && historyGroups.every((group) => view.expandedAccounts.has(group.pin));
+  toggle.hidden = historyGroups.length === 0;
+  toggle.textContent = allExpanded ? '收起全部历史' : '展开全部历史';
+  toggle.setAttribute('aria-expanded', String(allExpanded));
   list.replaceChildren();
   if (!runs.length) {
-    list.append(node('div', 'empty', '暂无测试结果。在下方选择账号并开始测试，即可在这里查看结果和评分。'));
+    list.append(node('div', 'empty', '暂无测试结果。在下方选择账号并开始测试，即可按账号查看结果和评分。'));
     return;
   }
-  for (const run of view.showAll ? runs : runs.slice(0, recent)) {
-    const item = node('article', 'card run-item');
-    const top = node('div', 'card-top');
-    const runHeading = node('div', 'run-heading');
-    runHeading.append(node('h3', '', run.accountLabel || run.accountPin));
-    if (run.source === 'schedule') runHeading.append(node('span', 'pill neutral', '周期'));
-    top.append(runHeading, node('span', 'pill ' + statusTone(run), statusName(run)));
+  for (const group of ordered) {
+    const { pin, account, runs: accountRuns } = group;
+    const run = accountRuns[0];
+    const older = accountRuns.slice(1);
+    const entry = node('article', 'card result-entry');
+    entry.dataset.pin = pin;
+    const main = node('div', 'result-main');
+    const identity = node('div', 'result-account');
+    const title = node('div', 'result-title');
+    title.append(node('h3', '', account?.label || run.accountLabel || pin));
+    if (run.source === 'schedule') title.append(node('span', 'pill neutral', '周期'));
+    identity.append(title);
+    const accountMeta = [account?.user, account?.providerName || run.provider, account?.plan].filter(Boolean).join(' · ');
+    if (accountMeta) identity.append(node('span', 'help', accountMeta));
+    const outcome = node('div', 'result-outcome');
+    const headline = node('div', 'result-headline');
+    headline.append(node('span', 'pill ' + statusTone(run), statusName(run)));
+    const timing = timingBadge(run);
+    if (timing) headline.append(timing);
+    outcome.append(headline);
     const facts = node('div', 'facts');
     facts.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
-    const timing = timingAssessment(run);
-    if (timing) {
-      const badge = node('span', 'pill ' + timing.tone, timing.label);
-      badge.title = timing.reason;
-      facts.append(badge);
-    }
+    const parts = [];
+    if (run.durationMs != null) parts.push(formatDuration(run.durationMs));
+    if (run.usage?.total != null) parts.push(run.usage.total + ' tokens');
+    parts.push(formatTime(run.createdAt));
+    facts.append(node('span', 'result-meta', parts.join(' · ')));
     facts.title = run.model;
+    outcome.append(facts);
     const busy = run.status === 'queued' || run.status === 'running';
-    if (busy) {
-      const progress = node('p', 'run-progress' + (run.status === 'running' ? ' active' : ''));
-      progress.dataset.runId = run.id;
-      progress.setAttribute('role', 'status');
-      item.append(top, facts, progress);
-    } else item.append(top, facts);
-    const meta = node('div', 'run-meta');
-    if (run.durationMs != null) meta.append(node('span', '', formatDuration(run.durationMs)));
-    if (run.usage) {
-      const usage = node('span', '', run.usage.total != null ? run.usage.total + ' tokens' : usageText(run.usage));
-      usage.title = usageText(run.usage);
-      meta.append(usage);
+    if (busy) outcome.append(runProgressLine(run));
+    if (run.error && run.failureKind !== 'rate_limit') outcome.append(node('p', 'result-error error-text', run.error));
+    const action = node('div', 'result-action');
+    action.append(actionButton(run));
+    main.append(identity, outcome, action);
+    entry.append(main);
+    if (older.length) {
+      const expanded = view.expandedAccounts.has(pin);
+      const bar = node('div', 'result-history-head');
+      const historyToggle = node('button', 'history-toggle');
+      historyToggle.type = 'button';
+      historyToggle.dataset.historyFor = pin;
+      historyToggle.setAttribute('aria-expanded', String(expanded));
+      const olderActive = older.filter((r) => r.status === 'queued' || r.status === 'running').length;
+      historyToggle.textContent = `历史记录 ${older.length} 条` + (olderActive ? `（${olderActive} 项进行中）` : '');
+      historyToggle.addEventListener('click', () => {
+        if (view.expandedAccounts.has(pin)) view.expandedAccounts.delete(pin);
+        else view.expandedAccounts.add(pin);
+        renderRuns();
+        list.querySelector(`[data-history-for="${CSS.escape(pin)}"]`)?.focus();
+      });
+      bar.append(historyToggle);
+      entry.append(bar);
+      if (expanded) {
+        const history = node('div', 'result-history');
+        for (const old of older) history.append(buildHistoryRow(old));
+        entry.append(history);
+      }
     }
-    if (run.error && run.failureKind !== 'rate_limit') meta.append(node('span', 'error-text', run.error));
-    if (meta.childNodes.length) item.append(meta);
-    const foot = node('div', 'card-foot');
-    foot.append(node('span', '', formatTime(run.createdAt)));
-    const btn = node('button', 'btn small' + (run.status === 'done' ? ' tinted' : ''),
-      busy ? '取消' : run.status === 'done' ? '查看 / 评分' : '查看');
-    btn.addEventListener('click', () => busy ? cancelRun(run.id, btn) : loadRun(run.id));
-    foot.append(btn);
-    item.append(foot);
-    list.append(item);
+    list.append(entry);
   }
   updateRunProgress();
 }
+
+
 
 async function cancelRun(id, button) {
   if (button) button.disabled = true;
@@ -925,7 +1007,14 @@ function bind() {
   });
   $('#admin-toggle').addEventListener('click', () => toggleAdmin($('#admin-fields').hidden));
   $('#toggle-runs').addEventListener('click', () => {
-    view.showAll = !view.showAll;
+    const counts = new Map();
+    for (const run of view.data?.runs || []) counts.set(run.accountPin, (counts.get(run.accountPin) || 0) + 1);
+    const pins = [...counts].filter(([, count]) => count > 1).map(([pin]) => pin);
+    const allExpanded = pins.length > 0 && pins.every((pin) => view.expandedAccounts.has(pin));
+    for (const pin of pins) {
+      if (allExpanded) view.expandedAccounts.delete(pin);
+      else view.expandedAccounts.add(pin);
+    }
     renderRuns();
   });
   $('#select-all').addEventListener('change', (event) => {
