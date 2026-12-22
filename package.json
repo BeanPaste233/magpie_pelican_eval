@@ -1,8 +1,8 @@
 {
   "name": "magpie-pelican-eval",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
-  "description": "鹈鹕测评 · Compare ChatGPT subscription accounts in Magpie with manual or scheduled pelican drawing tests, automatic duration scores, saved recovery retests, manual review and optional account routing controls.",
+  "description": "鹈鹕测评 · Rolling tests, automatic cooldown and recovery probes, score history and optional routing controls for ChatGPT subscriptions in Magpie.",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
@@ -52,8 +52,8 @@
     "permissions": [],
     "icon": "https://raw.githubusercontent.com/BeanPaste233/magpie_pelican_eval/main/page/icon.svg",
     "summary": {
-      "zh": "批量或周期测试 ChatGPT 订阅账号，按耗时门限自动评分并可人工复评；限额恢复后自动复测一次，配置可保存；可选联动 Magpie 调度开关。",
-      "en": "Compare ChatGPT subscriptions with manual or scheduled pelican drawing tests. Score by duration, flag limited accounts, automatically retest once on recovery with saved settings, review manually and optionally control Magpie routing."
+      "zh": "双队列轮测 ChatGPT 订阅账号，按耗时评分，集中配置调度容量、周期和限额复测。连续降智后停调，到期自动复测，通过后恢复调度。支持历史趋势和人工复评。",
+      "en": "Rotate ChatGPT subscriptions through manual and scheduled tests with a routing reserve. Review scores on account cards, configure cooldowns, and automatically retest suspended or rate-limited accounts before restoring service."
     }
   },
   "repository": {

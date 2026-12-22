@@ -7,7 +7,9 @@ import { normaliseState } from '../lib/store.mjs';
 import { makeHarness, startRunAndWait, waitFor } from './helpers/harness.mjs';
 
 function acct(state, pin) { return state.accounts.find((a) => a.pin === pin); }
-async function allowFastTimer(h) { return h.call('/api/settings', { minSeconds: 0, maxSeconds: 86400 }); }
+// These cases exercise the direct (non-rolling) scheduler. Rotation and its
+// extra Off/On calls are covered separately in rotation.test.mjs.
+async function allowFastTimer(h) { return h.call('/api/config', { rolling: false, concurrency: 1, minSeconds: 0, maxSeconds: 86400 }); }
 
 test('state exposes only ChatGPT subscription accounts and their model/level metadata', async (t) => {
   const h = await makeHarness(t);
@@ -324,7 +326,7 @@ test('a running test can be cancelled and cannot then be scored', async (t) => {
   assert.equal(scored.status, 409);
   releaseHold();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(h.fake.adminCalls.length, 0);
+  assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off', 'on']);
 });
 
 test('live routing and reasoning progress appear before the first visible token', async (t) => {
@@ -828,7 +830,7 @@ test('fast completed run automatically gets zero, degrades and stops scheduling;
 test('time gate includes both boundaries; passing answers get 60 and just-outside answers get 0', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 9, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
-  await h.call('/api/settings', { minSeconds: 60, maxSeconds: 120 });
+  await h.call('/api/config', { rolling: false, minSeconds: 60, maxSeconds: 120 });
   const durations = [60000, 120000, 59999, 120001];
   h.fake.setChatHandler(async (call, res) => {
     clock += durations.shift();

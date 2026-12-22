@@ -67,6 +67,7 @@ test('packaged server hook uses MAGPIE_ADDR and applies scores at the threshold 
   assert.equal(fake.account('codex/acct-a').on, false);
   assert.equal((await post('scores', { runId, score: 60 })).apply.action, 'on');
   assert.equal(fake.account('codex/acct-a').on, true);
-  assert.deepEqual(fake.adminCalls.map((call) => call.action), ['off', 'on']);
+  // One temporary hold while testing and one manual degradation.
+  assert.deepEqual(fake.adminCalls.map((call) => call.action), ['off', 'on', 'off', 'on']);
   assert.equal(fake.account('codex/acct-b').on, true);
 });

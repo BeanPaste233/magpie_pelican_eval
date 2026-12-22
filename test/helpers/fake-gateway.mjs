@@ -27,6 +27,11 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     try {
+      if (req.method === 'GET' && url.pathname === '/v1/magpie/concurrency' && state.lanes) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ object: 'concurrency', data: state.lanes }));
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/v1/magpie/accounts') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ object: 'list', data: state.accounts }));

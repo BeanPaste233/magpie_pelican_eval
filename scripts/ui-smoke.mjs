@@ -3,20 +3,37 @@
 // Usage: node scripts/ui-smoke.mjs [chrome path] [--screenshots]
 import { chromium } from 'playwright-core';
 import http from 'node:http';
+import { sampleAccounts } from '../test/helpers/fake-gateway.mjs';
 import { listenHTTP } from '../test/helpers/ports.mjs';
 import { makeHarness, waitFor } from '../test/helpers/harness.mjs';
+import assert from 'node:assert/strict';
 
 const args = process.argv.slice(2);
 const chrome = args.find((arg) => !arg.startsWith('--')) || process.env.CHROME_PATH ||
   (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : '/usr/bin/google-chrome');
 const screenshots = args.includes('--screenshots');
-const allowFastTimer = (h) => h.call('/api/settings', { minSeconds: 0, maxSeconds: 86400 });
+const allowFastTimer = (h) => h.call('/api/config', { minSeconds: 0, maxSeconds: 86400, rolling: false });
 const acct = (state, pin) => state.accounts.find((a) => a.pin === pin);
 const cleanups = [];
 const t = { after: (fn) => cleanups.push(fn) };
+const toggleSettings = (p) => p.locator('#config-toggle').click();
+async function saveSettings(p) {
+  await p.locator('#config-save').click();
+  await p.locator('#config-fields').waitFor({ state: 'hidden', timeout: 8000 });
+}
+const firstCard = (p) => p.locator('#account-A01');
+const review = (p) => firstCard(p).getByRole('button', { name: '查看 / 复评' }).first().click();
+const configPosts = (p) => {
+  const bodies = [];
+  p.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().endsWith('/api/config')) bodies.push(req.postDataJSON());
+  });
+  return bodies;
+};
 let browser;
 try {
   const h = await makeHarness(t);
+  await h.call('/api/config', { rolling: false, concurrency: 1 });
   browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 890 } });
   page.setDefaultTimeout(8000);
@@ -25,14 +42,21 @@ try {
   page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
   await page.goto(h.base + '/?theme=light', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.querySelectorAll('#account-list input[type=checkbox]').length === 3);
-  const headings = await page.locator('main h2, .threshold-row h3').allTextContents();
-  if (headings.join('/') !== '调度联动/鹈鹕测试配置/评分阈值/限额恢复复测/周期测试/测试结果/账号状态') throw new Error('unexpected layout: ' + headings.join('/'));
-  if (await page.locator('#test-config input[type=checkbox]').count()) throw new Error('account checkboxes in configuration');
+  assert.deepEqual(await page.locator('main h2').allTextContents(), ['测试配置', '账号轮测', '账号状态']);
+  assert.equal(await page.locator('form, #results, #runs-list').count(), 0);
+  assert.equal(await page.locator('#test-config button').filter({ hasText: '保存' }).count(), 1);
+  assert.equal(await page.locator('#config-fields').isVisible(), false);
+  assert.equal(await page.locator('#account-list').evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length), 3);
+  assert.equal(await page.locator('#normal-list .pending').count(), 3);
+  await page.fill('#account-search', 'b@ex');
+  assert.equal(await page.locator('.account-item:visible').count(), 1);
+  await page.locator('.dispatch').first().click();
+  assert.equal(await page.inputValue('#account-search'), '');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'account-A01');
+  await toggleSettings(page);
   if (await page.locator('#model-select').isDisabled()) throw new Error('model selection requires an account');
-  if (await page.locator('#admin-fields').isVisible()) throw new Error('configured key field should be collapsed');
-  await page.click('#admin-toggle');
   await page.locator('#admin-key').waitFor();
-  await page.click('#admin-toggle');
+  await toggleSettings(page);
   const badge = await page.locator('#admin-badge').textContent();
   if (!badge.includes('已配置')) throw new Error('admin badge: ' + badge);
 
@@ -40,31 +64,39 @@ try {
   if (await checks.nth(2).isEnabled()) throw new Error('wrong provider allowed');
   await page.check('#select-all');
   if (await page.locator('#account-list input:checked').count() !== 2) throw new Error('matching selection failed');
+  await toggleSettings(page);
   await page.selectOption('#effort-select', 'medium');
+  await page.click('#refresh');
+  await page.waitForFunction(() => !document.querySelector('#refresh').disabled);
+  assert.equal(await page.inputValue('#effort-select'), 'medium');
+  assert.equal((await h.getState()).effort, null);
+  await saveSettings(page);
   if (await checks.nth(1).isEnabled() || await checks.nth(1).isChecked()) throw new Error('incompatible effort allowed');
+  await toggleSettings(page);
   await page.selectOption('#model-select', 'chatgpt-api/gpt-5.5');
+  await saveSettings(page);
   if (await checks.first().isChecked() || await checks.nth(2).isDisabled() || await page.isEnabled('#start-btn')) throw new Error('stale selection');
+  await toggleSettings(page);
   await page.selectOption('#model-select', 'codex/gpt-5.5');
-  await page.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
   const modelOptions = await page.locator('#model-select option').allTextContents();
   if (!modelOptions.some((x) => x.includes('codex/gpt-5.5'))) throw new Error('model options missing: ' + JSON.stringify(modelOptions));
   await page.selectOption('#model-select', 'codex/gpt-5.5');
   const efforts = await page.locator('#effort-select option').allTextContents();
   if (!efforts.includes('high')) throw new Error('effort options missing: ' + JSON.stringify(efforts));
   await page.selectOption('#effort-select', 'high');
+  await saveSettings(page);
+  await page.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
   await page.click('#start-btn');
-  await page.waitForFunction(() => {
-    const runs = document.querySelector('#runs-list')?.textContent || '';
-    const accounts = document.querySelector('#account-list')?.textContent || '';
-    return runs.includes('已评分 · 0 分') && runs.includes('耗时超限 · 已降智') && accounts.includes('已退出调度');
-  });
+  await firstCard(page).filter({ hasText: '耗时超限 · 已降智' }).filter({ hasText: '已退出调度' }).waitFor();
+  assert.ok((await firstCard(page).innerText()).includes('连续降智 1/3'));
+  assert.match(await firstCard(page).innerText(), /有效通过率 0%/);
   const runCall = h.fake.chatCalls[0];
   if (runCall.headers['x-magpie-account'] !== 'codex/acct-a' || runCall.body.reasoning_effort !== 'high') throw new Error('bad run call');
   let mainState = await h.getState();
   let mainRun = mainState.runs.find((r) => r.id === mainState.runs[0].id);
   if (mainRun.reviewScore !== 0 || mainRun.reviewSource !== 'timing' || mainRun.reviewState !== 'degraded') throw new Error('automatic timing failure missing');
   if (h.fake.adminCalls.length !== 1 || h.fake.adminCalls[0].action !== 'off' || h.fake.account('codex/acct-a').on !== false) throw new Error('automatic timing failure did not stop scheduling');
-  await page.locator('#runs-list .result-entry').first().getByRole('button', { name: '查看 / 评分' }).click();
+  await firstCard(page).locator('.trend-track button.bad').click();
   await page.waitForSelector('#review-panel:not([hidden])');
   await page.waitForFunction(() => document.querySelector('#review-preview')?.srcdoc?.includes('<svg'));
   if (await page.inputValue('#score-number') !== '0') throw new Error('failed timing run should default to zero');
@@ -78,9 +110,9 @@ try {
   await page.waitForFunction(() => document.querySelector('#score-feedback')?.textContent.includes('评分已保存'), null, { timeout: 8000 });
   if (h.fake.account('codex/acct-a').on !== false) throw new Error('manual re-score 30 should keep account off');
   if (h.fake.adminCalls.length !== 1) throw new Error('already-off account should not receive another off call');
-
-
-
+  await page.check('#blind-toggle');
+  assert.ok(!(await page.locator('#review-meta').textContent()).includes('Codex A'));
+  await page.uncheck('#blind-toggle');
   await page.keyboard.press('Escape');
   await page.waitForSelector('#review-panel', { state: 'hidden' });
   // Simulate a manual re-enable in Magpie; the page polls every 2 seconds.
@@ -91,7 +123,7 @@ try {
   if (h.fake.account('codex/acct-a').on !== false) throw new Error('reapply did not turn acct-a off');
 
   // Open the same result again and restore the official On flag.
-  await page.getByRole('button', { name: '查看 / 评分' }).click();
+  await review(page);
   await page.frameLocator('#review-preview').locator('svg circle').waitFor();
   await page.screenshot({ path: '.test-tmp/ui-dialog.png' });
   await page.fill('#score-number', '90');
@@ -104,47 +136,60 @@ try {
 
   await page.click('#review-close');
   await page.waitForSelector('#review-panel', { state: 'hidden' });
+  await toggleSettings(page);
   await page.fill('#threshold-input', '');
-  await page.click('#threshold-save');
-  if (await page.getAttribute('#threshold-save', 'data-armed') === '1') throw new Error('empty threshold accepted');
+  await page.click('#config-save');
+  if (await page.getAttribute('#config-save', 'data-armed') === '1') throw new Error('empty threshold accepted');
   await page.fill('#threshold-input', '65');
-  await page.click('#threshold-save');
+  await page.click('#config-save');
   if ((await h.getState()).threshold !== 60) throw new Error('threshold changed without confirmation');
   await page.fill('#threshold-input', '70');
-  if (await page.getAttribute('#threshold-save', 'data-armed') === '1') throw new Error('confirmation carried over');
+  if (await page.getAttribute('#config-save', 'data-armed') === '1') throw new Error('confirmation carried over');
   if (await page.inputValue('#threshold-range') !== '70') throw new Error('threshold controls out of sync');
-  await page.click('#threshold-save');
-  await page.click('#threshold-save');
-  await page.waitForFunction(() => document.querySelector('#threshold-feedback').textContent.includes('阈值已保存'));
+  await page.click('#config-save');
+  await saveSettings(page);
   if ((await h.getState()).threshold !== 70) throw new Error('threshold not persisted');
   await page.check('#select-all');
   await page.click('#start-btn');
-  await page.waitForFunction(() => document.querySelector('#run-total').textContent === '2' && [...document.querySelectorAll('.result-entry .result-main')].filter((el) => el.textContent.includes('已评分 · 0 分')).length === 2);
+  await page.waitForFunction(() => document.querySelectorAll('#exceptions button').length && document.querySelector('#exceptions').textContent.includes('降智 2'));
+  await page.locator('#exceptions button').first().click();
+  assert.equal(await page.locator('.account-item:visible').count(), 2);
+  await page.locator('[data-filter=all]').click();
   if (h.fake.chatCalls.length !== 3) throw new Error('batch did not run on both matched accounts');
   await page.click('#refresh');
   await waitFor(async () => { const s = await h.getState(); return s.runs.length === 3 && s.runs.every((r) => r.status === 'done') && s.runs.filter((r) => r.reviewScore === 0).length === 2 && s.runs.some((r) => r.reviewScore === 90 && r.reviewSource === 'manual'); });
   await page.goto(h.base + '/?theme=dark');
   await page.waitForSelector('.account-item');
+  await toggleSettings(page);
   for (const width of [1024, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 860 });
     if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('horizontal overflow at ' + width);
+    assert.ok(await page.locator('.threshold-controls').evaluate((el) => el.clientHeight < 60));
     if (width === 390) await page.screenshot({ path: '.test-tmp/ui-mobile.png', fullPage: true });
   }
-  await page.locator('.result-entry .result-main .result-action button').first().click();
+  await toggleSettings(page);
+  await review(page);
   await page.frameLocator('#review-preview').locator('svg circle').waitFor();
   if (await page.locator('#review-panel').evaluate((el) => el.scrollWidth > el.clientWidth)) throw new Error('mobile dialog overflow');
   await page.click('#review-close');
   await page.check('#select-all');
   await page.click('#start-btn');
-  if (await page.locator('.result-entry').count() !== 2) throw new Error('results should be grouped into account entries');
+  await firstCard(page).locator('.history-toggle').filter({ hasText: '历史记录 3 条' }).waitFor();
+  await page.locator('#account-A02 .history-toggle').filter({ hasText: '历史记录 2 条' }).waitFor();
+  await page.locator('#batch-percent').filter({ hasText: '100%' }).waitFor();
   if (await page.locator('.history-run').count() !== 0) throw new Error('history should start collapsed');
-  await page.locator('.result-entry').first().locator('.history-toggle').click();
-  if (await page.locator('.history-run').count() !== 2) throw new Error('one account should expand only its own two older runs');
+  await firstCard(page).locator('.history-toggle').click();
+  assert.equal(await page.locator('.history-run').count(), 3);
+  await firstCard(page).locator('.history-run').last().getByRole('button', { name: '查看 / 复评' }).click();
+  await page.locator('#review-panel').waitFor();
+  assert.equal(await page.inputValue('#score-number'), '90');
+  assert.equal(await page.inputValue('#score-note'), '复测通过');
+  await page.click('#review-close');
   await page.click('#toggle-runs');
-  if (await page.locator('.history-run').count() !== 3 || (await page.getAttribute('#toggle-runs', 'aria-expanded')) !== 'true') throw new Error('expand all history failed');
+  if (await page.locator('.history-run').count() !== 5 || (await page.getAttribute('#toggle-runs', 'aria-expanded')) !== 'true') throw new Error('expand all history failed');
   await page.click('#toggle-runs');
   if (await page.locator('.history-run').count() !== 0) throw new Error('collapse all history failed');
-  if (await page.locator('.result-entry').count() !== 2) throw new Error('account entries changed after history toggles');
+  assert.equal(await page.locator('.account-item').count(), 3);
   if (errors.length) throw new Error('browser console errors: ' + errors.join(' | '));
 
   // A fresh installation has no key, no test history and may have no accounts.
@@ -155,13 +200,20 @@ try {
   await first.locator('html[data-theme=light]').waitFor({ timeout: 3000 });
   await first.emulateMedia({ colorScheme: 'dark' });
   await first.locator('html[data-theme=dark]').waitFor({ timeout: 3000 });
+  await first.locator('#admin-status').filter({ hasText: '仅评分' }).waitFor();
+  await toggleSettings(first);
   await first.locator('#admin-key').waitFor({ timeout: 8000 });
   await first.locator('#admin-fields summary').click();
   if (await first.isEnabled('#start-btn') || await first.isEnabled('#model-select') || await first.isEnabled('#select-all')) throw new Error('empty state controls active');
   if (await first.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('key setup overflow');
   await first.fill('#admin-key', 'test-admin-key');
-  await first.click('#admin-save');
-  await first.locator('#admin-fields').waitFor({ state: 'hidden', timeout: 8000 });
+  await saveSettings(first);
+  assert.equal((await empty.getState()).adminConfigured, true);
+  await toggleSettings(first);
+  assert.equal(await first.inputValue('#admin-key'), '');
+  await first.check('#admin-clear');
+  await saveSettings(first);
+  assert.equal((await empty.getState()).adminConfigured, false);
   await first.close();
 
   // Magpie frames a page-service page in <iframe sandbox="allow-scripts">,
@@ -202,12 +254,15 @@ try {
   }, theme);
   await expectTheme('dark', '#c2b3ff');
   await sandbox.locator('#select-all').check();
+  await toggleSettings(sandbox);
   await sandbox.locator('#run-count').fill('3');
   await pushTheme({ dark: false, wall: true, tokens: { accent: '#336699', pane: '#ffffffcc' } });
   await expectTheme('light', '#336699');
   if (await sandbox.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)')) throw new Error('host wallpaper hidden');
   if (!(await sandbox.locator('#select-all').isChecked()) || await sandbox.locator('#run-count').inputValue() !== '3') throw new Error('theme reset configuration');
-  await sandbox.getByRole('button', { name: '查看 / 评分' }).first().click({ timeout: 8000 });
+  await saveSettings(sandbox);
+  assert.equal((await h.getState()).count, 3);
+  await sandbox.getByRole('button', { name: '查看 / 复评' }).first().click({ timeout: 8000 });
   await sandbox.frameLocator('#review-preview').locator('svg circle').waitFor({ timeout: 8000 });
   await sandbox.locator('#score-note').fill('未保存的评分备注');
   await pushTheme({ dark: true });
@@ -246,7 +301,7 @@ try {
   await parent.close();
 
   // A reasoning model may think for a long time before its first visible token.
-  const slow = await makeHarness(t);
+  const slow = await makeHarness(t, { runTimeoutMs: 15000 });
   await allowFastTimer(slow);
   let releaseThinking, releaseAnswer;
   const thinkingGate = new Promise((resolve) => { releaseThinking = resolve; });
@@ -283,24 +338,23 @@ try {
   releaseThinking();
   await slowPage.waitForFunction(() => document.querySelector('.run-progress')?.textContent.includes('模型思考中'));
   await slowPage.screenshot({ path: '.test-tmp/ui-progress.png' });
-  if (await slowPage.getByRole('button', { name: '查看 / 评分' }).count()) throw new Error('run finished before visible output');
+  assert.match(await slowPage.locator('.run-stage').innerText(), /思考中 · [0-9]+:[0-9]+/);
+  if (await slowPage.getByRole('button', { name: '查看 / 复评' }).count()) throw new Error('run finished before visible output');
   releaseAnswer();
-  await slowPage.waitForFunction(() => document.querySelector('#runs-list')?.textContent.includes('已评分 · 60 分') && document.querySelector('#runs-list')?.textContent.includes('耗时合格 · 默认60分'));
+  await firstCard(slowPage).filter({ hasText: '耗时合格 · 默认60分' }).waitFor();
+  assert.equal(await firstCard(slowPage).locator('.score').textContent(), '60 分');
   if (await slowPage.locator('.run-progress').count()) throw new Error('progress not cleared after completion');
   await slowPage.close();
 
-  // Concurrency is adjustable in the top card; timing warnings are advisory.
+  // All execution limits are validated and persisted in a single request.
   const parallel = await makeHarness(t);
   const releaseParallel = [];
   let parallelStarted = 0;
-  let bothArrived;
-  const bothStreams = new Promise((resolve) => { bothArrived = resolve; });
   t.after(() => { for (const release of releaseParallel.splice(0)) release(); });
   parallel.fake.setChatHandler(async (call, res) => {
     parallelStarted++;
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex', 'x-magpie-model': 'codex/gpt-5.5' });
     res.write(': waiting for the model\n\n');
-    if (parallelStarted === 2) bothArrived();
     await new Promise((resolve) => releaseParallel.push(resolve));
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '模拟并发回答' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
     res.end();
@@ -309,40 +363,43 @@ try {
   parallelPage.setDefaultTimeout(8000);
   await parallelPage.goto(parallel.base + '/?theme=light');
   await parallelPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
-  const changeSetting = async (selector, value) => {
-    await parallelPage.locator(selector).fill(String(value));
-    await parallelPage.locator(selector).press('Tab');
-  };
-  await changeSetting('#concurrency-input', 2);
-  await waitFor(async () => (await parallel.getState()).concurrency === 2);
-  await parallelPage.waitForFunction(() => document.querySelector('#execution-feedback').textContent.includes('并发数已保存'));
-  await changeSetting('#min-seconds', 1);
-  await waitFor(async () => (await parallel.getState()).minSeconds === 1);
-  await changeSetting('#max-seconds', 3);
-  await waitFor(async () => (await parallel.getState()).maxSeconds === 3);
-  await parallelPage.waitForFunction(() => document.querySelector('#timing-help').textContent.includes('1–3 秒内'));
-  await parallelPage.selectOption('#model-select', 'codex/gpt-5.5');
+  const posted = configPosts(parallelPage);
+  await toggleSettings(parallelPage);
+  await parallelPage.fill('#concurrency-input', '2');
+  await parallelPage.fill('#min-seconds', '1');
+  await parallelPage.fill('#max-seconds', '3');
+  await parallelPage.uncheck('#rolling');
+  assert.equal(posted.length, 0);
+  await saveSettings(parallelPage);
+  assert.deepEqual(posted, [{ concurrency: 2, minSeconds: 1, maxSeconds: 3, rolling: false }]);
+  assert.match(await parallelPage.locator('#config-summary').textContent(), /1–3 秒/);
   await parallelPage.check('#select-all');
   if (await parallelPage.locator('#account-list input:checked').count() !== 2) throw new Error('concurrency selection count');
   await parallelPage.click('#start-btn');
-  await bothStreams;
+  await waitFor(() => parallelStarted === 2);
   await parallelPage.waitForFunction(() => document.querySelectorAll('.run-progress').length === 2);
   if (parallelStarted !== 2) throw new Error('requests did not run concurrently');
   await new Promise((resolve) => setTimeout(resolve, 1200));
   for (const release of releaseParallel.splice(0)) release();
-  await parallelPage.waitForFunction(() => [...document.querySelectorAll('.result-entry .pill')].filter((el) => el.textContent === '耗时合格 · 默认60分').length === 2 && [...document.querySelectorAll('.result-entry .pill')].filter((el) => el.textContent === '已评分 · 60 分').length === 2);
+  await parallelPage.waitForFunction(() => document.querySelectorAll('.dispatch.passed').length === 2);
+  assert.deepEqual(await parallelPage.locator('.outcome .score').allTextContents(), ['60 分', '60 分']);
   let parallelState = await parallel.getState();
   if (parallelState.minSeconds !== 1 || parallelState.maxSeconds !== 3) throw new Error('min/max limits not persisted');
   if (parallel.fake.adminCalls.length !== 0 || parallelState.runs.some((r) => r.reviewSource !== 'timing' || r.reviewScore !== 60)) throw new Error('passing durations should auto score 60');
   if (parallelState.accounts.filter((a) => a.score !== null).some((a) => a.score !== 60 || a.state !== 'schedulable' || !a.on)) throw new Error('passing durations should keep accounts schedulable');
-  await changeSetting('#min-seconds', 4);
-  await parallelPage.waitForFunction(() => document.querySelector('#timing-feedback').textContent.includes('不能小于最短合格时间'));
+  await toggleSettings(parallelPage);
+  await parallelPage.fill('#min-seconds', '4');
+  await parallelPage.click('#config-save');
+  await parallelPage.locator('#config-feedback').filter({ hasText: '不能小于最短合格时间' }).waitFor();
   if ((await parallel.getState()).maxSeconds !== 3 || (await parallel.getState()).minSeconds !== 1) throw new Error('invalid min/max range was saved');
   await parallelPage.click('#refresh');
-  await parallelPage.waitForFunction(() => document.querySelector('#timing-feedback').textContent === '');
-  if ((await parallel.getState()).minSeconds !== 1 || await parallelPage.inputValue('#min-seconds') !== '1') throw new Error('refresh should restore saved timing limits after invalid input');
+  await parallelPage.waitForFunction(() => !document.querySelector('#refresh').disabled);
+  assert.equal(await parallelPage.inputValue('#min-seconds'), '4');
+  await parallelPage.click('#config-reset');
+  assert.equal(await parallelPage.inputValue('#min-seconds'), '1');
+  await toggleSettings(parallelPage);
   await parallelPage.screenshot({ path: '.test-tmp/ui-concurrency-timing.png' });
-  await parallelPage.locator('.result-entry').filter({ hasText: '耗时合格 · 默认60分' }).first().getByRole('button', { name: '查看 / 评分' }).click();
+  await review(parallelPage);
   await parallelPage.locator('#review-panel').waitFor({ state: 'visible' });
   if (!(await parallelPage.locator('#review-meta').textContent()).includes('默认评 60 分')) throw new Error('review missing automatic pass reason');
   if (await parallelPage.inputValue('#score-number') !== '60') throw new Error('automatic pass should prefill 60');
@@ -358,18 +415,20 @@ try {
   await scheduledPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
   if (await scheduledPage.locator('#schedule-status').textContent() !== '未启用') throw new Error('schedule should default to off');
   if ((await scheduledPage.locator('#schedule-summary').textContent()).includes('每账号')) throw new Error('unconfigured schedule summary');
+  const cyclePosts = configPosts(scheduledPage);
+  await toggleSettings(scheduledPage);
   await scheduledPage.check('#schedule-enabled');
-  await scheduledPage.click('#schedule-save');
-  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-feedback').textContent.includes('请先在下方'));
+  await scheduledPage.click('#config-save');
+  await scheduledPage.locator('#config-feedback').filter({ hasText: '请先勾选周期目标' }).waitFor();
   if ((await scheduled.getState()).schedule.enabled) throw new Error('schedule enabled without targets');
-  await scheduledPage.selectOption('#model-select', 'codex/gpt-5.5');
-  await scheduledPage.selectOption('#effort-select', 'high');
-  await scheduledPage.fill('#run-count', '2');
+  await scheduledPage.selectOption('#schedule-model', 'codex/gpt-5.5');
+  await scheduledPage.selectOption('#schedule-effort', 'high');
+  await scheduledPage.fill('#schedule-count', '2');
   await scheduledPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
+  await scheduledPage.click('#targets-import');
+  assert.equal(await scheduledPage.locator('#schedule-targets input:checked').count(), 1);
   await scheduledPage.fill('#schedule-interval', '1');
-  await scheduledPage.click('#schedule-save');
-  await waitFor(async () => (await scheduled.getState()).schedule.enabled === true);
-  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-feedback').textContent.includes('周期测试已启用'));
+  await saveSettings(scheduledPage);
   let scheduleState = await scheduled.getState();
   const oneHour = 60 * 60 * 1000;
   if (scheduleState.schedule.intervalMinutes !== 60 || scheduleState.schedule.nextRunAt !== scheduleClock.now + oneHour) throw new Error('schedule deadline saved incorrectly');
@@ -379,43 +438,49 @@ try {
   const summary = await scheduledPage.locator('#schedule-summary').textContent();
   if (!summary.includes('每 1 小时') || !summary.includes('Codex A') || !summary.includes('GPT-5.5') || !summary.includes('high') || !summary.includes('每账号 2 次')) throw new Error('unexpected schedule summary: ' + summary);
   if (await scheduledPage.locator('#schedule-status').textContent() !== '已启用' || !(await scheduledPage.locator('#schedule-next').textContent()).includes('下次预计')) throw new Error('enabled schedule status missing');
+  // Manual selections must not overwrite targets or reset the current timer.
+  await scheduledPage.check('#select-all');
+  await toggleSettings(scheduledPage);
+  await scheduledPage.fill('#concurrency-input', '4');
+  await saveSettings(scheduledPage);
+  assert.deepEqual(cyclePosts.at(-1), { concurrency: 4 });
+  assert.deepEqual((await scheduled.getState()).schedule, scheduleState.schedule);
   scheduleClock.now += oneHour;
   const cycle = await scheduled.svc.tickSchedule();
   if (!cycle.ok || cycle.created !== 2) throw new Error('scheduled cycle did not enqueue: ' + JSON.stringify(cycle));
-  await scheduledPage.waitForFunction(() => document.querySelector('#run-total').textContent === '1' && document.querySelector('#run-summary').textContent.includes('2 条记录'));
-  await scheduledPage.waitForFunction(() => {
-    const entries = [...document.querySelectorAll('.result-entry')];
-    const main = entries[0]?.querySelector('.result-main');
-    const toggle = entries[0]?.querySelector('.history-toggle');
-    return entries.length === 1 && main?.textContent.includes('周期') && main?.textContent.includes('已评分 · 60 分') && main?.textContent.includes('耗时合格 · 默认60分') && toggle?.textContent.includes('历史记录 1 条');
-  });
+  await scheduledPage.locator('#batch-label').filter({ hasText: '2 / 2' }).waitFor();
+  const cycleCard = firstCard(scheduledPage);
+  assert.match(await cycleCard.locator('.outcome').innerText(), /周期/);
+  assert.match(await cycleCard.locator('.history-toggle').innerText(), /历史记录 2 条/);
+  assert.match(await cycleCard.locator('.pass-rate').innerText(), /100%/);
   if (await scheduledPage.locator('.history-run').count() !== 0) throw new Error('older periodic run should start collapsed inside the account entry');
   scheduleState = await scheduled.getState();
   if (scheduleState.runs.some((r) => r.source !== 'schedule' || r.reviewSource !== 'timing' || r.reviewScore !== 60 || !r.reviewedAt)) throw new Error('periodic runs should receive normal automatic timing scores');
   if (scheduled.fake.adminCalls.length !== 0 || scheduleState.accounts.filter((a) => a.score !== null).some((a) => a.score !== 60 || a.state !== 'schedulable' || !a.on)) throw new Error('passing periodic runs should keep accounts schedulable');
   await scheduledPage.screenshot({ path: '.test-tmp/ui-schedule.png', fullPage: true });
-  await scheduledPage.locator('.result-entry .result-main').first().getByRole('button', { name: '查看 / 评分' }).click();
+  await review(scheduledPage);
   await scheduledPage.locator('#review-panel').waitFor({ state: 'visible' });
   const scheduledMeta = await scheduledPage.locator('#review-meta').textContent();
   if (!scheduledMeta.includes('周期测试') || !scheduledMeta.includes('默认评 60 分')) throw new Error('review missing periodic source or automatic score reason');
   await scheduledPage.locator('#review-close').click();
+  await toggleSettings(scheduledPage);
   await scheduledPage.uncheck('#schedule-enabled');
-  if (!(await scheduledPage.locator('#schedule-save').textContent()).includes('停止周期测试')) throw new Error('stop label not shown');
-  await scheduledPage.click('#schedule-save');
-  await waitFor(async () => (await scheduled.getState()).schedule.enabled === false);
-  await scheduledPage.waitForFunction(() => document.querySelector('#schedule-status').textContent === '未启用' && document.querySelector('#schedule-feedback').textContent.includes('周期测试已停止'));
+  await saveSettings(scheduledPage);
+  assert.equal(await scheduledPage.locator('#schedule-status').textContent(), '未启用');
   scheduleState = await scheduled.getState();
   if (scheduleState.schedule.nextRunAt !== null || scheduleState.runs.length !== 2 || scheduleState.runs.some((r) => r.status !== 'done')) throw new Error('disabling lost completed periodic results');
   // Switching to minutes converts the saved one hour to 60; one minute itself is accepted.
+  await toggleSettings(scheduledPage);
   await scheduledPage.selectOption('#schedule-unit', 'minutes');
   if (await scheduledPage.inputValue('#schedule-interval') !== '60') throw new Error('hour to minute conversion failed');
   await scheduledPage.fill('#schedule-interval', '1');
   await scheduledPage.check('#schedule-enabled');
-  await scheduledPage.click('#schedule-save');
+  await saveSettings(scheduledPage);
   await waitFor(async () => { const s = await scheduled.getState(); return s.schedule.enabled && s.schedule.intervalMinutes === 1 && s.schedule.nextRunAt === scheduleClock.now + 60 * 1000; });
   await scheduledPage.waitForFunction(() => document.querySelector('#schedule-summary').textContent.includes('每 1 分钟'));
+  await toggleSettings(scheduledPage);
   await scheduledPage.uncheck('#schedule-enabled');
-  await scheduledPage.click('#schedule-save');
+  await saveSettings(scheduledPage);
   await waitFor(async () => (await scheduled.getState()).schedule.enabled === false);
   await scheduledPage.close();
 
@@ -440,11 +505,9 @@ try {
   await limitedPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
   await limitedPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
   await limitedPage.click('#start-btn');
-  await limitedPage.waitForFunction(() => {
-    const run = document.querySelector('.result-entry .result-main');
-    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
-    return run?.textContent.includes('限额') && account?.querySelector('.account-badges .pill.warn')?.textContent === '限额';
-  });
+  await firstCard(limitedPage).locator('.limit-info').waitFor();
+  assert.equal(await firstCard(limitedPage).locator('.account-check .pill').textContent(), '限额');
+  assert.match(await limitedPage.locator('#exceptions').innerText(), /限额 1/);
   const limitedText = await limitedPage.locator('body').textContent();
   if (limitedText.includes(rawLimit) || limitedText.includes('usage_limit') || limitedText.includes('rate_limit_exceeded')) throw new Error('raw Magpie limit JSON leaked to the page');
   if (!limitedText.includes('可调度')) throw new Error('limit marker should not replace schedulable badge');
@@ -453,17 +516,16 @@ try {
   const limitedAccount = limitedState.accounts.find((a) => a.pin === 'codex/acct-a');
   if (!limitedAccount.rateLimited || limitedAccount.on !== true || limitedAccount.state !== 'schedulable') throw new Error('limited account marker missing or wrongly degraded');
   await limitedPage.screenshot({ path: '.test-tmp/ui-rate-limit.png', fullPage: true });
-  await limitedPage.locator('.result-entry .result-main').first().getByRole('button', { name: '查看' }).click();
+  await firstCard(limitedPage).getByRole('button', { name: '查看', exact: true }).click();
   await limitedPage.locator('#review-panel').waitFor({ state: 'visible' });
   if (await limitedPage.locator('#review-title').textContent() !== '账号限额') throw new Error('limited review title missing');
   const limitedModal = await limitedPage.locator('#review-panel').textContent();
   if (!limitedModal.includes('本次没有可评分的回答') || limitedModal.includes(rawLimit) || limitedModal.includes('{')) throw new Error('limited review should be compact and clean');
   await limitedPage.locator('#review-close').click();
-  await limitedPage.click('#start-btn');
-  await limitedPage.waitForFunction(() => {
-    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
-    return document.querySelectorAll('.result-entry').length === 1 && document.querySelector('#run-total').textContent === '1' && document.querySelector('.result-entry .result-main')?.textContent.includes('已评分 · 60 分') && document.querySelector('.result-entry .history-toggle')?.textContent.includes('历史记录 1 条') && !account?.querySelector('.account-badges .pill.warn');
-  });
+  await firstCard(limitedPage).getByRole('button', { name: '单账号复测' }).click();
+  await firstCard(limitedPage).locator('.score').filter({ hasText: '60 分' }).waitFor();
+  assert.equal(await firstCard(limitedPage).locator('.limit-info').count(), 0);
+  assert.equal(await firstCard(limitedPage).locator('.pass-rate').innerText(), '有效通过率 100% (1/1)');
   if ((await limited.getState()).accounts.find((a) => a.pin === 'codex/acct-a').rateLimited !== false) throw new Error('successful retest should clear limited marker');
   await limitedPage.close();
 
@@ -492,10 +554,10 @@ try {
   if (await recoveryPage.isChecked('#recovery-enabled') !== true) throw new Error('recovery testing should default to enabled');
   if (await recoveryPage.inputValue('#recovery-model') !== '' || !(await recoveryPage.isDisabled('#recovery-effort'))) throw new Error('default auto recovery should inherit last test settings');
   if (!(await recoveryPage.locator('#recovery-summary').textContent()).includes('每个恢复账号自动测 1 次')) throw new Error('missing recovery summary');
+  await toggleSettings(recoveryPage);
   await recoveryPage.selectOption('#recovery-model', 'codex/gpt-5.5');
   await recoveryPage.selectOption('#recovery-effort', 'low');
-  await recoveryPage.click('#recovery-save');
-  await recoveryPage.waitForFunction(() => document.querySelector('#recovery-feedback')?.textContent.includes('恢复复测配置已保存'));
+  await saveSettings(recoveryPage);
   let recoveryState = await recovery.getState();
   if (recoveryState.recovery.modelId !== 'codex/gpt-5.5' || recoveryState.recovery.effort !== 'low' || recoveryState.recovery.enabled !== true) throw new Error('recovery configuration did not persist');
   const recoverySummary = await recoveryPage.locator('#recovery-summary').textContent();
@@ -503,17 +565,14 @@ try {
   await recoveryPage.reload({ waitUntil: 'domcontentloaded' });
   await recoveryPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
   await recoveryPage.waitForFunction(() => document.querySelector('#recovery-model')?.value === 'codex/gpt-5.5' && document.querySelector('#recovery-effort')?.value === 'low');
+  await toggleSettings(recoveryPage);
   await recoveryPage.selectOption('#model-select', 'codex/gpt-5.5');
   await recoveryPage.selectOption('#effort-select', 'high');
+  await saveSettings(recoveryPage);
   await recoveryPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
   await recoveryPage.click('#start-btn');
-  await recoveryPage.waitForFunction(() => {
-    const entry = document.querySelector('.result-entry .result-main');
-    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
-    const wait = [...(account?.querySelectorAll('.account-badges .pill') || [])].find((el) => el.textContent === '等待自动复测');
-    return entry?.textContent.includes('限额') && Boolean(wait);
-  });
-  const waitingShot = await recoveryPage.screenshot({ path: '.test-tmp/ui-recovery-waiting.png', fullPage: true });
+  await firstCard(recoveryPage).locator('.limit-info').filter({ hasText: '等待自动复测' }).waitFor();
+  await recoveryPage.screenshot({ path: '.test-tmp/ui-recovery-waiting.png', fullPage: true });
   recoveryState = await recovery.getState();
   if (recoveryState.recovery.pendingCount !== 1 || !acct(recoveryState, 'codex/acct-a').recoveryPending) throw new Error('limited account should wait for automatic recovery');
   recoveryLimited = false;
@@ -525,18 +584,12 @@ try {
     return run?.status === 'running' && acct(s, 'codex/acct-a').recoveryInFlight ? s : null;
   });
   if (recovery.fake.chatCalls.length !== 2) throw new Error('recovery test did not send exactly one extra request');
-  await recoveryPage.waitForFunction(() => {
-    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
-    const badge = [...(account?.querySelectorAll('.account-badges .pill') || [])].find((el) => el.textContent === '自动复测中');
-    return Boolean(badge) && document.querySelector('.result-entry .result-main')?.textContent.includes('自动复测');
-  });
+  await firstCard(recoveryPage).locator('.limit-info').filter({ hasText: '自动复测中' }).waitFor();
+  assert.match(await firstCard(recoveryPage).locator('.task').innerText(), /限额自动复测/);
   await recoveryPage.screenshot({ path: '.test-tmp/ui-recovery-inflight.png', fullPage: true });
   releaseHeldRecovery();
-  await recoveryPage.waitForFunction(() => {
-    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
-    const main = document.querySelector('.result-entry .result-main');
-    return !account?.querySelector('.account-badges .pill.warn') && !account?.textContent.includes('自动复测中') && main?.textContent.includes('自动复测') && main?.textContent.includes('已评分 · 60 分');
-  });
+  await firstCard(recoveryPage).locator('.outcome').filter({ hasText: '限额自动复测' }).filter({ hasText: '60 分' }).waitFor();
+  assert.equal(await firstCard(recoveryPage).locator('.limit-info').count(), 0);
   recoveryState = await recovery.getState();
   const recoveredA = acct(recoveryState, 'codex/acct-a');
   const autoRun = recoveryState.runs.find((r) => r.source === 'recovery');
@@ -546,8 +599,101 @@ try {
   if (recCalls[0].body.reasoning_effort !== 'high') throw new Error('manual test should have used the separately selected high effort');
   if ((await recoveryPage.locator('body').textContent()).includes('RAW_RECOVERY_UI')) throw new Error('raw limited response leaked into recovery UI');
   await recoveryPage.locator('.history-toggle').click();
-  if (!(await recoveryPage.locator('.history-run').first().textContent()).includes('限额')) throw new Error('older limited manual run missing from recovery account history');
+  assert.match(await recoveryPage.locator('.history-run').last().innerText(), /限额/);
   await recoveryPage.close();
+
+  // Rolling isolation and genuine capacity waits use the backend scheduler.
+  const rolling = await makeHarness(t, { runTimeoutMs: 20000 });
+  await rolling.call('/api/config', { minSeconds: 0 });
+  const queue = await browser.newPage({ viewport: { width: 1280, height: 890 } });
+  queue.setDefaultTimeout(8000);
+  await queue.goto(rolling.base);
+  await firstCard(queue).waitFor();
+  const defaults = await rolling.getState();
+  assert.equal(defaults.rolling, true);
+  assert.equal(defaults.concurrency, 3);
+  assert.equal(defaults.reservePercent, 80);
+  let releaseRolling;
+  rolling.fake.setChatHandler((_, res) => {
+    releaseRolling = () => res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }));
+  });
+  t.after(() => releaseRolling?.());
+  await queue.check('#select-all');
+  await queue.click('#start-btn');
+  await queue.locator('.running-row').waitFor();
+  await queue.locator('#queue-reason').filter({ hasText: '保留' }).waitFor();
+  const holding = await rolling.getState();
+  assert.ok(holding.queueReason);
+  assert.equal(await queue.locator('#queue-reason').textContent(), holding.queueReason);
+  assert.equal(await queue.locator('#normal-list .queued').count(), 1);
+  assert.equal(await queue.locator('.account-item').filter({ hasText: '临时停调' }).count(), 1);
+  assert.equal(rolling.fake.chatCalls.length, 1);
+  await queue.click('#queue-toggle');
+  await queue.locator('#queue-toggle[aria-pressed=true]').waitFor();
+  assert.equal((await rolling.getState()).paused, true);
+  releaseRolling();
+  await queue.locator('.dispatch.passed').waitFor();
+  assert.equal(rolling.fake.chatCalls.length, 1);
+  await queue.locator('#normal-list .queued').click();
+  await queue.locator('.account-item:focus .task button').click();
+  await queue.locator('.outcome').filter({ hasText: '已取消' }).waitFor();
+  assert.equal((await rolling.getState()).runs.filter((r) => r.status === 'cancelled').length, 1);
+  await queue.click('#queue-toggle');
+  await queue.locator('#queue-toggle[aria-pressed=false]').waitFor();
+  assert.equal((await rolling.getState()).paused, false);
+  await queue.close();
+
+  // Short cooldown can be overridden manually. Long suspension requires a
+  // passing probe, explicit restore or manual review before the next test.
+  const suspensionClock = { now: Date.now() };
+  const suspension = await makeHarness(t, { now: () => suspensionClock.now, scheduleSweepMs: 86400000 });
+  const cooldown = await browser.newPage();
+  cooldown.setDefaultTimeout(8000);
+  await cooldown.goto(suspension.base);
+  await toggleSettings(cooldown);
+  await cooldown.fill('#first-retry', '7');
+  await cooldown.fill('#second-retry', '15');
+  await cooldown.fill('#streak-limit', '2');
+  await cooldown.fill('#suspension-days', '4');
+  await cooldown.fill('#reserve-percent', '0');
+  await cooldown.uncheck('#idle-first');
+  await saveSettings(cooldown);
+  const saved = await suspension.getState();
+  assert.deepEqual([saved.firstRetryMinutes, saved.secondRetryMinutes, saved.streakLimit, saved.suspensionDays, saved.reservePercent, saved.idleFirst], [7, 15, 2, 4, 0, false]);
+  const cooldownCard = firstCard(cooldown);
+  const retry = cooldownCard.getByRole('button', { name: '单账号复测' });
+  await retry.click();
+  await cooldownCard.filter({ hasText: '冷却中 · 连续降智 1/2 次 · 复测' }).waitFor();
+  await retry.click();
+  await cooldownCard.filter({ hasText: '长期停调 · 连续降智 2/2 次 · 复测' }).waitFor();
+  assert.ok(await retry.isDisabled() && await cooldownCard.locator('input').isDisabled());
+  await review(cooldown);
+  await cooldown.click('#review-close');
+  await cooldown.click('#restore-owned');
+  assert.ok(acct(await suspension.getState(), 'codex/acct-a').suspendedUntil);
+  await cooldown.click('#restore-owned');
+  await cooldown.locator('#restore-feedback').filter({ hasText: '已恢复 1 个' }).waitFor();
+  await cooldown.locator('#account-A01 input:enabled').waitFor();
+  assert.ok(await retry.isEnabled());
+  // Deactivating both optional probes must still leave the long probe armed.
+  await toggleSettings(cooldown);
+  await cooldown.fill('#streak-limit', '1');
+  await cooldown.uncheck('#cooldown-enabled');
+  await cooldown.uncheck('#recovery-enabled');
+  await saveSettings(cooldown);
+  suspensionClock.now += 1000;
+  await retry.click();
+  await cooldownCard.filter({ hasText: '长期停调 · 连续降智 1/1 次 · 复测' }).waitFor();
+  const due = acct(await suspension.getState(), 'codex/acct-a').retestAt;
+  assert.equal(due, suspensionClock.now + 4 * 86400000);
+  await suspension.call('/api/config', { minSeconds: 0 });
+  suspensionClock.now = due;
+  await suspension.svc.tickSchedule();
+  await cooldownCard.locator('.outcome').filter({ hasText: '降智复测' }).filter({ hasText: '60 分' }).waitFor();
+  assert.equal(await cooldownCard.locator('.pass-rate').textContent(), '有效通过率 25% (1/4)');
+  assert.ok(await retry.isEnabled());
+  assert.equal(acct(await suspension.getState(), 'codex/acct-a').suspendedUntil, null);
+  await cooldown.close();
 
   // Simulate the magpie web page.service proxy under a path prefix. Every
   // asset and API call must stay relative to the service URL.
@@ -575,31 +721,54 @@ try {
     await sub.close();
   } finally { await new Promise((resolve) => proxy.close(resolve)); }
 
-  if (screenshots) {
-    // Fresh demo state: the range accommodates millisecond mock responses.
-    const visual = await makeHarness(t);
-    await visual.call('/api/settings', { minSeconds: 0, maxSeconds: 30 });
-    for (const [theme, output] of [['light', 'docs/screenshots/ui-smoke.png'], ['dark', 'docs/screenshots/ui-dark.png']]) {
-      const shot = await browser.newPage({ viewport: { width: 1280, height: 980 } });
-      shot.setDefaultTimeout(8000);
-      await shot.goto(visual.base + '/?theme=' + theme);
-      await shot.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
-      await shot.selectOption('#model-select', 'codex/gpt-5.5');
-      await shot.selectOption('#effort-select', 'high');
-      await shot.check('#select-all');
-      await shot.click('#start-btn');
-      await shot.waitForFunction(() => {
-        const items = [...document.querySelectorAll('.result-entry .result-main')];
-        return items.length === 2 && items.every((el) => el.textContent.includes('已评分 · 60 分') && el.textContent.includes('耗时合格 · 默认60分'));
-      });
-      await shot.click('#refresh');
-      await shot.waitForFunction(() => document.querySelector('#refresh')?.disabled === false);
-      await shot.screenshot({ path: output, fullPage: true });
-      await shot.close();
-    }
+  // Keep both lanes populated with a single batch from the fake gateway.
+  // Exercise the same live state in smoke runs and the optional documentation captures.
+  const sample = sampleAccounts();
+  const examples = ['A', 'B', 'C', 'D', 'E', 'F'].map((name, index) => {
+    const id = 'acct-' + name.toLowerCase();
+    return { ...sample[index % 2], id, pin: `codex/${id}`, label: `Codex ${name}`, user: `${name.toLowerCase()}@example.com` };
+  });
+  const visual = await makeHarness(t, { accounts: examples, runTimeoutMs: 30000 });
+  const preset = { modelId: 'codex/gpt-5.5', effort: 'high', count: 1 };
+  await visual.call('/api/config', { ...preset, minSeconds: 0, maxSeconds: 30, reservePercent: 50 });
+  const held = [];
+  function releaseDemo() {
+    visual.fake.setChatHandler(null);
+    for (const res of held.splice(0)) res.end('data: [DONE]\n\n');
   }
+  t.after(releaseDemo);
+  visual.fake.setChatHandler((call, res) => {
+    const pin = call.headers['x-magpie-account'];
+    if (pin === 'codex/acct-c') {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3600' });
+      res.end(JSON.stringify({ error: { message: 'Usage limit reached', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    const delta = pin === 'codex/acct-d' ? { reasoning_content: '整理思路' } : { content: '模拟回答' };
+    res.write('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n');
+    if (pin === 'codex/acct-a' || pin === 'codex/acct-b') res.end('data: [DONE]\n\n');
+    else held.push(res);
+  });
+  await visual.call('/api/runs', { ...preset, accounts: examples.map((a) => a.pin) });
+  await waitFor(() => held.length === 2);
+  for (const [theme, output] of [['light', 'docs/screenshots/ui-smoke.png'], ['dark', 'docs/screenshots/ui-dark.png']]) {
+    const shot = await browser.newPage({ viewport: { width: 1280, height: 980 } });
+    shot.setDefaultTimeout(8000);
+    await shot.goto(visual.base + '/?theme=' + theme);
+    await shot.locator('.run-stage').filter({ hasText: '思考中' }).waitFor();
+    await shot.locator('.run-stage').filter({ hasText: '输出中' }).waitFor();
+    assert.equal(await shot.locator('#normal-list .passed').count(), 2);
+    assert.equal(await shot.locator('#normal-list .queued').count(), 1);
+    assert.equal(await shot.locator('#exceptions').textContent(), '限额 1');
+    assert.equal(await shot.locator('#batch-percent').textContent(), '50%');
+    if (screenshots) await shot.screenshot({ path: output, fullPage: true });
+    await shot.close();
+  }
+  releaseDemo();
+  await waitFor(async () => (await visual.getState()).runs.every((r) => r.status !== 'queued' && r.status !== 'running'));
 
-  console.log('UI smoke passed: key setup, configuration, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
+  console.log('UI smoke passed: key setup and removal, unified settings, rolling, capacity, pause, cancellation, suspension, manual restore, search, filters, card links, trend, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

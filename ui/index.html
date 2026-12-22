@@ -18,118 +18,120 @@
   </header>
   <div id="notice" class="notice" role="alert" hidden></div>
 
-  <section class="card admin-card" aria-labelledby="admin-heading">
-    <div class="section-head">
-      <div class="heading">
-        <h2 id="admin-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6M10 7l2-2a5 5 0 0 1 7 7l-2 2M14 17l-2 2a5 5 0 0 1-7-7l2-2"/></svg>调度联动</h2>
-        <span id="admin-badge" class="pill neutral">检查中</span>
-        <span id="admin-status" class="inline-status" role="status"></span>
-      </div>
-      <button id="admin-toggle" type="button" class="btn" aria-expanded="false" aria-controls="admin-fields">
-        管理密钥<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-      </button>
-    </div>
-    <div id="admin-fields" hidden>
-      <p class="help">评分后自动同步 Magpie 账号开关。恢复调度时，只会开启本插件关闭的账号。</p>
-      <div class="admin-form">
-        <input id="admin-key" type="password" aria-label="本机管理密钥" autocomplete="off" spellcheck="false" placeholder="粘贴 admin local 网关密钥，保存后不回显">
-        <button id="admin-save" class="btn primary" type="button">保存密钥</button>
-        <button id="admin-clear" class="btn" type="button">清除本地密钥</button>
-      </div>
-      <details class="details">
-        <summary>如何创建管理密钥？</summary>
-        <pre class="codeblock">magpie gateway-key add "Pelican Eval Admin"
-magpie gateway-key admin &lt;id&gt; local</pre>
-        <p class="help">复制第一条命令输出的一次性密钥，第二条命令仅授予本机管理权限。密钥保存在插件服务端，环境变量 <code>MAGPIE_PELICAN_ADMIN_KEY</code> 优先。</p>
-      </details>
-    </div>
-  </section>
-
   <section id="test-config" class="card" aria-labelledby="config-heading">
     <div class="section-head">
-      <h2 id="config-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>鹈鹕测试配置</h2>
-      <a class="jump" href="#accounts">前往账号<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6"/></svg></a>
-    </div>
-    <div class="config-fields">
-      <label class="field"><span>模型</span><select id="model-select" disabled><option value="">读取模型中…</option></select></label>
-      <label class="field"><span>思考等级</span><select id="effort-select" disabled><option value="">默认</option></select></label>
-      <label class="field"><span>每个账号测试次数</span><input id="run-count" type="number" min="1" max="10" step="1" value="1" required></label>
-      <label class="field"><span>并发数</span><input id="concurrency-input" type="number" min="1" max="10" step="1" value="1" inputmode="numeric" title="同时执行的最大测试数（1–10），修改后自动保存"></label>
-    </div>
-    <p id="execution-feedback" class="inline-status" role="status"></p>
-    <div class="threshold-row">
-      <div>
-        <h3><label for="threshold-input">评分阈值</label></h3>
-        <p class="help">低于阈值标记为降智，达到阈值即可调度。手动覆盖或恢复的账号不变。</p>
+      <div class="heading">
+        <h2 id="config-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>测试配置</h2>
+        <span id="admin-badge" class="pill neutral">检查中</span>
+        <span id="admin-status" class="inline-status" role="status"></span>
+        <span id="draft" class="pill warn" hidden>有未保存的更改</span>
       </div>
-      <div class="threshold-controls">
-        <input id="threshold-range" type="range" min="0" max="100" step="1" value="60" aria-label="调整评分阈值">
-        <input id="threshold-input" type="number" min="0" max="100" step="1" value="60" required>
-        <button id="threshold-save" class="btn" type="button">保存阈值</button>
+      <button id="config-toggle" type="button" class="btn tinted" aria-expanded="false" aria-controls="config-fields" disabled>设置<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+    </div>
+    <div id="config-summary" class="summary"></div>
+    <div id="config-fields" role="group" aria-label="测试与调度设置" hidden>
+      <section class="setting wide">
+        <h3>常规测试与评分</h3>
+        <div class="config-grid">
+          <label class="field"><span>模型</span><select id="model-select" disabled><option value="">读取模型中…</option></select></label>
+          <label class="field"><span>思考等级</span><select id="effort-select" disabled><option value="">默认</option></select></label>
+          <label class="field"><span>每账号次数</span><input id="run-count" type="number" min="1" max="10" step="1" inputmode="numeric" required></label>
+          <label class="field"><span>并发数</span><input id="concurrency-input" type="number" min="1" max="10" step="1" inputmode="numeric" required></label>
+        </div>
+        <div class="config-grid timing-grid">
+          <div class="field"><label for="threshold-input">评分阈值</label><div class="threshold-controls">
+            <input id="threshold-range" type="range" min="0" max="100" step="1" value="60" aria-label="调整评分阈值">
+            <input id="threshold-input" type="number" min="0" max="100" step="1" value="60" required>
+          </div></div>
+          <label class="field"><span>最短合格时间（秒）</span><input id="min-seconds" type="number" min="0" max="86400" step="1" inputmode="numeric" required></label>
+          <label class="field"><span>最长合格时间（秒）</span><input id="max-seconds" type="number" min="1" max="86400" step="1" inputmode="numeric" required></label>
+        </div>
+        <p class="help">耗时在范围内（含边界）默认评 60 分，超出范围评 0 分并标记降智。时间门限只影响之后完成的测试。有管理密钥时，低于评分阈值会尝试停止调度，手动覆盖或恢复的账号除外。</p>
+      </section>
+      <section id="admin-fields" class="setting">
+        <h3>管理密钥</h3>
+        <p class="help">本机管理密钥用于联动 Magpie 账号开关。未配置时只测试和评分。</p>
+        <input id="admin-key" type="password" aria-label="本机管理密钥" autocomplete="off" spellcheck="false" placeholder="粘贴本机管理密钥，保存后不回显">
+        <label class="check-line"><input id="admin-clear" type="checkbox">清除已保存的本机密钥</label>
+        <details class="details">
+          <summary>如何创建管理密钥？</summary>
+          <pre class="codeblock">magpie gateway-key add "Pelican Eval Admin"
+magpie gateway-key admin &lt;id&gt; local</pre>
+          <p class="help">复制第一条命令输出的一次性密钥，第二条命令仅授予本机管理权限。密钥保存在插件服务端，环境变量 <code>MAGPIE_PELICAN_ADMIN_KEY</code> 优先。</p>
+        </details>
+      </section>
+      <section class="setting">
+        <h3>滚动轮测与容量保护</h3>
+        <div class="heading">
+          <label class="check-line"><input type="checkbox" id="rolling">启用滚动轮测</label>
+          <label class="check-line"><input type="checkbox" id="idle-first">优先空闲账号</label>
+        </div>
+        <label class="field"><span>每个模型保留正常调度的比例（%）</span><input id="reserve-percent" type="number" min="0" max="100" step="1" inputmode="numeric" required></label>
+        <p class="help">有密钥时，测试账号会临时停调，不强制迁移已有会话。保留数向上取整，非零比例至少保留 1 个，多账号池至少留 1 个测试位。仅 1 个账号时设为 0 才能临时停调。</p>
+      </section>
+      <section class="setting">
+        <div class="section-head"><h3>降智冷却与长期停调</h3><label class="check-line"><input type="checkbox" id="cooldown-enabled">短间隔复测</label></div>
+        <div class="config-grid pairs">
+          <label class="field"><span>首次复测（分钟）</span><input id="first-retry" type="number" min="1" max="525600" step="1" inputmode="numeric" required></label>
+          <label class="field"><span>再次复测（分钟）</span><input id="second-retry" type="number" min="1" max="525600" step="1" inputmode="numeric" required></label>
+          <label class="field"><span>连续降智次数上限</span><input id="streak-limit" type="number" min="1" max="30" step="1" inputmode="numeric" required></label>
+          <label class="field"><span>长期停调（天）</span><input id="suspension-days" type="number" min="1" max="365" step="1" inputmode="numeric" required></label>
+        </div>
+        <p class="help">短冷却期间可手动提前测试。达到上限后长期停调，到期必须复测通过才能恢复。关闭短间隔或限额复测不影响到期复测。</p>
+      </section>
+      <section class="setting">
+        <div class="section-head"><div class="heading"><h3>限额恢复复测</h3><span id="recovery-status" class="pill"></span></div><label class="check-line"><input type="checkbox" id="recovery-enabled">自动复测</label></div>
+        <div class="config-grid pairs">
+          <label class="field"><span>复测模型</span><select id="recovery-model"></select></label>
+          <label class="field"><span>思考等级</span><select id="recovery-effort"></select></label>
+        </div>
+        <p class="help">按重置时间复测一次，未提供时间时约 15 分钟后检查。再次限额会重新等待，手动测试成功会取消待执行的复测。</p>
+        <p id="recovery-summary" class="schedule-summary"></p>
+        <p id="recovery-last" class="help"></p>
+      </section>
+      <section class="setting wide">
+        <div class="section-head"><div class="heading"><h3>周期测试</h3><span id="schedule-status" class="pill"></span><span id="schedule-next" class="help"></span></div><label class="check-line"><input type="checkbox" id="schedule-enabled">启用周期测试</label></div>
+        <div class="config-grid schedule-grid">
+          <label class="field"><span>周期模型</span><select id="schedule-model"></select></label>
+          <label class="field"><span>思考等级</span><select id="schedule-effort"></select></label>
+          <label class="field"><span>每账号次数</span><input id="schedule-count" type="number" min="1" max="10" step="1" inputmode="numeric" required></label>
+          <div class="field"><label for="schedule-interval">每隔</label><div class="interval-controls"><input id="schedule-interval" type="number" min="1" max="8760" step="1" value="12" required inputmode="numeric" title="测试周期支持 1 分钟至 365 天"><select id="schedule-unit" aria-label="周期单位"><option value="minutes">分钟</option><option value="hours" selected>小时</option><option value="days">天</option></select></div></div>
+        </div>
+        <div class="section-head">
+          <strong id="targets-count"></strong>
+          <div class="heading"><button id="targets-import" type="button" class="btn small">导入手动勾选</button><button id="targets-all" type="button" class="btn small">全选匹配目标</button></div>
+        </div>
+        <div id="schedule-targets" role="group" aria-label="周期目标"></div>
+        <p class="help">周期目标独立保存，手动勾选不会改变周期目标。到点后自动测试并消耗真实额度，跳过限额、冷却和长期停调账号。</p>
+        <p id="schedule-summary" class="schedule-summary"></p>
+        <p id="schedule-last" class="help"></p>
+      </section>
+      <div class="config-footer wide">
+        <p id="config-feedback" class="inline-status" role="status"></p>
+        <button id="config-reset" type="button" class="btn">放弃修改</button>
+        <button id="config-save" type="button" class="btn primary">保存设置</button>
       </div>
     </div>
-    <div class="timing-row">
-      <div>
-        <h3><label for="min-seconds">测试时间门限</label></h3>
-        <p id="timing-help" class="help"></p>
-      </div>
-      <div class="timing-controls">
-        <label class="field"><span>最短合格时间（秒）</span><input id="min-seconds" type="number" min="0" max="86400" step="1" value="60" inputmode="numeric" title="最短合格耗时，含边界；0 表示不限下限。修改后自动保存"></label>
-        <label class="field"><span>最长合格时间（秒）</span><input id="max-seconds" type="number" min="1" max="86400" step="1" value="120" inputmode="numeric" title="最长合格耗时，含边界。修改后自动保存"></label>
-      </div>
-    </div>
-    <p id="timing-feedback" class="inline-status" role="status"></p>
-    <p id="threshold-feedback" class="inline-status" role="status"></p>
   </section>
 
-  <section id="recovery-config" class="card recovery-card" aria-labelledby="recovery-heading">
+  <section id="board" class="collection" aria-labelledby="board-heading">
     <div class="section-head">
-      <div class="heading">
-        <h2 id="recovery-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 9A7 7 0 0 1 18.5 7M17.9 15A7 7 0 0 1 5.5 17"/></svg>限额恢复复测</h2>
-        <span id="recovery-status" class="pill ok">已启用</span>
-      </div>
+      <h2 id="board-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 9a7 7 0 0 1 12.5-1.5M18 15a7 7 0 0 1-12.5 1.5"/></svg>账号轮测</h2>
+      <div class="heading batch"><span id="batch-label"></span><progress id="batch-progress" aria-label="本轮进度" value="0" max="1"></progress><strong id="batch-percent"></strong></div>
+      <button id="queue-toggle" class="btn" type="button" disabled>暂停补位</button>
     </div>
-    <p class="help">检测到限额后，到达记录的重置时间会为该账号自动跑一次测试；未提供重置时间时约 15 分钟后检查。成功后清除限额标记；若仍触发限额，会按新的重置时间重新等待，不会连续重试。复测配置会保存；模型选「自动」时沿用该账号最近一次测试的模型与思考等级。手动测试成功会取消尚未执行的自动复测。</p>
-    <div class="schedule-controls recovery-controls">
-      <label class="check-line schedule-enabled"><input type="checkbox" id="recovery-enabled" checked>启用自动复测</label>
-      <label class="field"><span>复测模型</span><select id="recovery-model"></select></label>
-      <label class="field"><span>思考等级</span><select id="recovery-effort"></select></label>
-      <button id="recovery-save" class="btn primary" type="button">保存复测配置</button>
+    <div class="card lanes">
+      <section class="lane">
+        <div class="section-head"><h3>正在测试 <span id="running-count"></span></h3><span id="queued-count" class="help"></span></div>
+        <div id="running-list"></div>
+      </section>
+      <section class="lane">
+        <div class="section-head"><h3>Magpie 正常调度 <span id="normal-count"></span></h3><span class="help" id="normal-summary"></span></div>
+        <div id="normal-list"></div>
+        <p class="help">已通过和待测账号均可接单。点编号定位下方卡片。</p>
+      </section>
+      <div class="section-head lane-foot"><span id="queue-reason" class="help" role="status"></span><div id="exceptions" class="heading"></div></div>
     </div>
-    <p id="recovery-summary" class="schedule-summary"></p>
-    <p id="recovery-last" class="help"></p>
-    <p id="recovery-feedback" class="inline-status" role="status"></p>
-  </section>
-
-  <section id="schedule-config" class="card schedule-card" aria-labelledby="schedule-heading">
-    <div class="section-head">
-      <div class="heading">
-        <h2 id="schedule-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>周期测试</h2>
-        <span id="schedule-status" class="pill neutral">未启用</span>
-        <span id="schedule-next" class="help"></span>
-      </div>
-    </div>
-    <p class="help">到达周期后自动按保存的账号和测试配置创建一批测试，完成后与手动测试一样按时间门限自动评分并尝试联动调度，仍可人工复评。保存时固定当前已选账号、模型、思考等级和次数；每次触发沿用当时的并发数。周期测试会消耗真实额度。支持 1 分钟至 365 天，可按分钟、小时或天设置。已标记限额的账号会在周期启动及排队任务出站前自动跳过，手动复测成功后才会重新纳入。</p>
-    <div class="schedule-controls">
-      <label class="check-line schedule-enabled"><input type="checkbox" id="schedule-enabled">启用周期测试</label>
-      <label class="field"><span>测试周期（每隔）</span><div class="interval-controls"><input id="schedule-interval" type="number" min="1" max="8760" step="1" value="12" inputmode="numeric" title="测试周期支持 1 分钟至 365 天"><select id="schedule-unit" aria-label="周期单位"><option value="minutes">分钟</option><option value="hours" selected>小时</option><option value="days">天</option></select></div></label>
-      <button id="schedule-save" class="btn primary" type="button">保存并启用</button>
-    </div>
-    <p id="schedule-summary" class="schedule-summary"></p>
-    <p id="schedule-last" class="help"></p>
-    <p id="schedule-feedback" class="inline-status" role="status"></p>
-  </section>
-
-  <section id="results" class="collection" aria-labelledby="results-heading">
-    <div class="section-head">
-      <div class="heading">
-        <h2 id="results-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7.5 15v-3m4.5 3V8m4.5 7v-5"/></svg>测试结果</h2>
-        <span id="run-total" class="count"></span>
-        <span id="run-summary" class="help"></span>
-      </div>
-      <button id="toggle-runs" class="btn small" type="button" aria-controls="runs-list" aria-expanded="false" hidden>展开全部</button>
-    </div>
-    <div id="runs-list" class="result-list"></div>
   </section>
 
   <section id="accounts" class="collection" aria-labelledby="accounts-heading">
@@ -138,6 +140,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <h2 id="accounts-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1"/></svg>账号状态</h2>
         <span id="account-count" class="count"></span>
         <button id="restore-owned" class="btn small" type="button" hidden>恢复本插件关闭的账号</button>
+        <button id="toggle-runs" class="btn small" type="button" aria-controls="account-list" aria-expanded="false" hidden>展开全部历史</button>
       </div>
       <div class="run-actions">
         <label class="check-line"><input type="checkbox" id="select-all" disabled>全选匹配账号</label>
@@ -149,6 +152,10 @@ magpie gateway-key admin &lt;id&gt; local</pre>
     <p id="run-hint" class="help" aria-live="polite"></p>
     <p id="run-feedback" class="inline-status" role="status"></p>
     <p id="restore-feedback" class="inline-status" role="status"></p>
+    <div class="section-head filters">
+      <input id="account-search" type="search" aria-label="搜索账号" placeholder="搜索编号、名称或邮箱">
+      <div id="account-filters" role="group" aria-label="按账号状态筛选"></div>
+    </div>
     <div id="account-list" class="cards"></div>
   </section>
 </main>
