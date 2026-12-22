@@ -4,7 +4,7 @@
 import { chromium } from 'playwright-core';
 import http from 'node:http';
 import { listenHTTP } from '../test/helpers/ports.mjs';
-import { makeHarness } from '../test/helpers/harness.mjs';
+import { makeHarness, waitFor } from '../test/helpers/harness.mjs';
 
 const args = process.argv.slice(2);
 const chrome = args.find((arg) => !arg.startsWith('--')) || process.env.CHROME_PATH ||
@@ -108,7 +108,16 @@ try {
   if (h.fake.chatCalls.length !== 3) throw new Error('batch did not run on both matched accounts');
   await page.click('#refresh');
   await page.waitForSelector('#threshold-feedback', { state: 'hidden' });
-  if (screenshots) await page.screenshot({ path: 'docs/screenshots/ui-smoke.png', fullPage: true });
+  if (screenshots) {
+    // Mock replies take milliseconds: use a demo timing range for normal badges.
+    await page.fill('#expected-seconds', '30');
+    await page.locator('#expected-seconds').press('Tab');
+    await waitFor(async () => (await h.getState()).expectedSeconds === 30);
+    await page.waitForFunction(() => [...document.querySelectorAll('.run-item .pill')].filter((el) => el.textContent === '耗时正常').length >= 2);
+    await page.click('#refresh');
+    await page.waitForSelector('#timing-feedback', { state: 'hidden' });
+    await page.screenshot({ path: 'docs/screenshots/ui-smoke.png', fullPage: true });
+  }
   await page.goto(h.base + '/?theme=dark');
   await page.waitForSelector('.account-item');
   if (screenshots) {
@@ -169,6 +178,8 @@ try {
       source.postMessage({ magpie: 1, id: data.id, result: window.hostTheme }, '*');
     });
     iframe.src = '/?theme=light';
+    iframe.style.width = '1200px';
+    iframe.style.height = '900px';
     document.body.append(iframe);
   });
   const sandbox = parent.frameLocator('#sandboxed');
@@ -204,6 +215,19 @@ try {
   });
   await root.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   await expectTheme('dark', '#a5b4fc');
+  // A sandbox without allow-forms blocks native form submits in real Magpie.
+  // Saving must work from a script action and must apply the score to the gateway.
+  await sandbox.locator('#score-number').fill('30');
+  const adminBeforeSandbox = h.fake.adminCalls.length;
+  await sandbox.locator('#score-save').click({ timeout: 8000 });
+  await sandbox.locator('#score-feedback').filter({ hasText: '评分已保存' }).waitFor({ timeout: 8000 });
+  await sandbox.locator('#account-list').filter({ hasText: '已退出调度' }).waitFor({ timeout: 8000 });
+  const sandboxState = await h.getState();
+  const scoredInSandbox = sandboxState.runs.find((r) => r.reviewScore === 30 && r.reviewState === 'degraded');
+  if (!scoredInSandbox) throw new Error('sandbox save did not persist score');
+  const scoredAccount = sandboxState.accounts.find((a) => a.pin === scoredInSandbox.accountPin);
+  if (!scoredAccount || scoredAccount.on !== false || scoredAccount.note !== '未保存的评分备注') throw new Error('sandbox score did not apply');
+  if (h.fake.adminCalls.length !== adminBeforeSandbox + 1 || h.fake.adminCalls.at(-1).action !== 'off') throw new Error('sandbox save did not switch the gateway account');
   await sandbox.locator('#review-close').click({ timeout: 8000 });
   await parent.evaluate(() => {
     window.hostTheme = { dark: false };
@@ -255,6 +279,64 @@ try {
   await slowPage.waitForFunction(() => document.querySelector('#runs-list')?.textContent.includes('待评分'));
   if (await slowPage.locator('.run-progress').count()) throw new Error('progress not cleared after completion');
   await slowPage.close();
+
+  // Concurrency is adjustable in the top card; timing warnings are advisory.
+  const parallel = await makeHarness(t);
+  const releaseParallel = [];
+  let parallelStarted = 0;
+  let bothArrived;
+  const bothStreams = new Promise((resolve) => { bothArrived = resolve; });
+  t.after(() => { for (const release of releaseParallel.splice(0)) release(); });
+  parallel.fake.setChatHandler(async (call, res) => {
+    parallelStarted++;
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex', 'x-magpie-model': 'codex/gpt-5.5' });
+    res.write(': waiting for the model\n\n');
+    if (parallelStarted === 2) bothArrived();
+    await new Promise((resolve) => releaseParallel.push(resolve));
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '模拟并发回答' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+    res.end();
+  });
+  const parallelPage = await browser.newPage({ viewport: { width: 1280, height: 980 } });
+  parallelPage.setDefaultTimeout(8000);
+  await parallelPage.goto(parallel.base + '/?theme=light');
+  await parallelPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
+  const changeSetting = async (selector, value) => {
+    await parallelPage.locator(selector).fill(String(value));
+    await parallelPage.locator(selector).press('Tab');
+  };
+  await changeSetting('#concurrency-input', 2);
+  await waitFor(async () => (await parallel.getState()).concurrency === 2);
+  await parallelPage.waitForFunction(() => document.querySelector('#execution-feedback').textContent.includes('并发数已保存'));
+  await changeSetting('#expected-seconds', 2);
+  await waitFor(async () => (await parallel.getState()).expectedSeconds === 2);
+  await changeSetting('#tolerance-seconds', 1);
+  await waitFor(async () => (await parallel.getState()).toleranceSeconds === 1);
+  await parallelPage.waitForFunction(() => document.querySelector('#timing-help').textContent.includes('1–3 秒内初判正常'));
+  await parallelPage.selectOption('#model-select', 'codex/gpt-5.5');
+  await parallelPage.check('#select-all');
+  if (await parallelPage.locator('#account-list input:checked').count() !== 2) throw new Error('concurrency selection count');
+  await parallelPage.click('#start-btn');
+  await bothStreams;
+  await parallelPage.waitForFunction(() => document.querySelectorAll('.run-progress').length === 2);
+  if (parallelStarted !== 2) throw new Error('requests did not run concurrently');
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  for (const release of releaseParallel.splice(0)) release();
+  await parallelPage.waitForFunction(() => [...document.querySelectorAll('.run-item .pill')].filter((el) => el.textContent === '耗时正常').length === 2);
+  let parallelState = await parallel.getState();
+  if (parallel.fake.adminCalls.length !== 0 || parallelState.accounts.some((a) => a.score !== null || a.state !== 'schedulable')) throw new Error('timing hint changed an account automatically');
+  await changeSetting('#expected-seconds', 1);
+  await waitFor(async () => (await parallel.getState()).expectedSeconds === 1);
+  await changeSetting('#tolerance-seconds', 0);
+  await waitFor(async () => (await parallel.getState()).toleranceSeconds === 0);
+  await parallelPage.waitForFunction(() => [...document.querySelectorAll('.run-item .pill')].filter((el) => el.textContent === '疑似降智 · 偏慢').length === 2);
+  await parallelPage.screenshot({ path: '.test-tmp/ui-concurrency-timing.png' });
+  parallelState = await parallel.getState();
+  if (parallel.fake.adminCalls.length !== 0 || parallelState.accounts.some((a) => a.score !== null || a.state !== 'schedulable')) throw new Error('slow timing hint should not auto-switch accounts');
+  await parallelPage.locator('.run-item').filter({ hasText: '疑似降智 · 偏慢' }).first().getByRole('button', { name: '查看 / 评分' }).click();
+  await parallelPage.locator('#review-panel').waitFor({ state: 'visible' });
+  const timingMeta = await parallelPage.locator('#review-meta').textContent();
+  if (!timingMeta.includes('耗时初判') || !timingMeta.includes('高于正常范围 1–1 秒')) throw new Error('review missing timing hint: ' + timingMeta);
+  await parallelPage.close();
 
   // Simulate the magpie web page.service proxy under a path prefix. Every
   // asset and API call must stay relative to the service URL.

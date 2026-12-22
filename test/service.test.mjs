@@ -377,3 +377,92 @@ test('live routing and reasoning progress appear before the first visible token'
   assert.match(h.logs.join('\n'), /run started/);
   assert.match(h.logs.join('\n'), /run done/);
 });
+
+test('concurrency limit runs streams in parallel, expands at runtime and refills freed slots', async (t) => {
+  const h = await makeHarness(t);
+  let started = 0;
+  let active = 0;
+  let maxActive = 0;
+  const releases = [];
+  t.after(() => { for (const release of releases.splice(0)) release(); });
+  h.fake.setChatHandler(async (call, res) => {
+    started++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex', 'x-magpie-model': 'codex/gpt-5.5' });
+    res.write(': held for concurrency test\n\n');
+    await new Promise((resolve) => releases.push(resolve));
+    try {
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '并发完成' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+      res.end();
+    } finally { active--; }
+  });
+  let state = await h.getState();
+  assert.equal(state.concurrency, 1);
+  await h.call('/api/runs', { accounts: ['codex/acct-a', 'codex/acct-b'], modelId: 'codex/gpt-5.5', count: 2 });
+  await waitFor(() => started === 1);
+  assert.equal((await h.getState()).runs.filter((r) => r.status === 'running').length, 1);
+  const raised = await h.call('/api/settings', { concurrency: 3 });
+  assert.equal(raised.concurrency, 3);
+  await waitFor(() => started === 3);
+  assert.equal(maxActive, 3);
+  state = await h.getState();
+  assert.equal(state.runs.filter((r) => r.status === 'running').length, 3);
+  assert.equal(state.runs.filter((r) => r.status === 'queued').length, 1);
+  for (const invalid of [0, 11, 1.5, '3', null]) {
+    const response = await h.request('/api/settings', { concurrency: invalid });
+    assert.equal(response.status, 400);
+  }
+  assert.equal((await h.getState()).concurrency, 3);
+  await h.call('/api/settings', { concurrency: 2 });
+  releases.shift()();
+  await waitFor(async () => (await h.getState()).runs.filter((r) => r.status === 'done').length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(started, 3);
+  releases.shift()();
+  await waitFor(() => started === 4);
+  assert.ok(maxActive <= 3);
+  while ((await h.getState()).runs.some((r) => r.status === 'running' || r.status === 'queued')) {
+    await waitFor(() => releases.length > 0);
+    releases.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  state = await h.getState();
+  assert.equal(maxActive, 3);
+  assert.equal(started, 4);
+  assert.equal(state.runs.filter((r) => r.status === 'done').length, 4);
+});
+
+test('test settings validate timing tolerance and survive restart without changing accounts', async (t) => {
+  const h = await makeHarness(t);
+  let state = await h.getState();
+  assert.equal(state.expectedSeconds, 90);
+  assert.equal(state.toleranceSeconds, 30);
+  const updated = await h.call('/api/settings', { expectedSeconds: 120, toleranceSeconds: 45 });
+  assert.equal(updated.expectedSeconds, 120);
+  assert.equal(updated.toleranceSeconds, 45);
+  state = await h.getState();
+  assert.equal(state.expectedSeconds, 120);
+  assert.equal(state.toleranceSeconds, 45);
+  assert.equal(h.fake.adminCalls.length, 0);
+  for (const invalid of [0, 3601, 1.5, '90', null]) {
+    const bad = await h.request('/api/settings', { expectedSeconds: invalid });
+    assert.equal(bad.status, 400);
+  }
+  for (const invalid of [-1, 3601, 1.5, '30', null]) {
+    const bad = await h.request('/api/settings', { toleranceSeconds: invalid });
+    assert.equal(bad.status, 400);
+  }
+  await h.call('/api/settings', { concurrency: 4, expectedSeconds: 105, toleranceSeconds: 15 });
+  await h.svc.close();
+  const svc2 = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, env: {}, log: () => {} });
+  await withTestPort((port) => svc2.listen(port));
+  t.after(async () => { try { await svc2.close(); } catch {} });
+  const res = await fetch('http://127.0.0.1:' + svc2.port + '/api/state', { headers: { 'x-pelican-token': svc2.token } });
+  assert.equal(res.status, 200);
+  state = await res.json();
+  assert.equal(state.concurrency, 4);
+  assert.equal(state.expectedSeconds, 105);
+  assert.equal(state.toleranceSeconds, 15);
+  assert.equal(state.adminConfigured, false);
+});

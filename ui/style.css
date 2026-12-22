@@ -80,9 +80,9 @@ input[type="checkbox"] { width: 15px; height: 15px; flex: none; }
 
 /* Settings */
 .main { width: min(100%, 1200px); margin: 0 auto; padding: 22px 28px 36px; display: flex; flex-direction: column; gap: 14px; }
-.topbar, .section-head, .heading, .card-top, .card-foot, .threshold-row, .threshold-controls, .score-inputs, .run-actions { display: flex; align-items: center; gap: 10px; }
-.topbar, .section-head, .card-top, .card-foot, .threshold-row { justify-content: space-between; }
-.section-head, .heading, .threshold-row, .card-foot { flex-wrap: wrap; }
+.topbar, .section-head, .heading, .card-top, .card-foot, .threshold-row, .timing-row, .threshold-controls, .timing-controls, .score-inputs, .run-actions { display: flex; align-items: center; gap: 10px; }
+.topbar, .section-head, .card-top, .card-foot, .threshold-row, .timing-row { justify-content: space-between; }
+.section-head, .heading, .threshold-row, .timing-row, .card-foot { flex-wrap: wrap; }
 .topbar { margin-bottom: 4px; }
 .topbar .btn { background: var(--card); border: 1px solid var(--line); }
 .heading { gap: 6px 9px; }
@@ -92,10 +92,13 @@ input[type="checkbox"] { width: 15px; height: 15px; flex: none; }
 #admin-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
 #admin-fields { border-top: 1px solid var(--line-2); padding-top: 12px; gap: 10px; }
 .admin-form { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; }
-.config-fields { display: grid; grid-template-columns: minmax(0, 2fr) 1fr 1fr; gap: 14px; }
-.threshold-row { border-top: 1px solid var(--line-2); padding-top: 12px; }
-.threshold-row .help { margin-top: 2px; }
+.config-fields { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(105px, 1fr) minmax(115px, 0.8fr) minmax(90px, 0.62fr); gap: 14px; }
+.threshold-row, .timing-row { border-top: 1px solid var(--line-2); padding-top: 12px; }
+.threshold-row .help, .timing-row .help { margin-top: 2px; }
+.timing-row .help { max-width: 640px; }
 .threshold-controls { flex: 0 1 340px; }
+.timing-controls { flex: 0 1 440px; align-items: flex-end; }
+.timing-controls .field { flex: 1 1 130px; max-width: 180px; }
 .threshold-controls input[type="number"], .score-inputs input[type="number"] { width: 72px; }
 
 /* Results and accounts */
@@ -165,11 +168,12 @@ dialog::backdrop { background: rgba(16, 16, 24, .36); }
   .main { padding: 16px; }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .threshold-controls { flex: 1 1 270px; }
+  .timing-controls { flex: 1 1 100%; }
 }
 @media (max-width: 720px) {
   .review-grid { grid-template-columns: minmax(0, 1fr); }
   #review-preview { height: 42vh; }
-  .config-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .config-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   .config-fields .field:first-child { grid-column: 1 / -1; }
   .admin-form { grid-template-columns: 1fr 1fr; }
   #admin-key { grid-column: 1 / -1; }
@@ -181,7 +185,8 @@ dialog::backdrop { background: rgba(16, 16, 24, .36); }
   .card, .review-body, .review-head { padding: 13px; }
   .cards { grid-template-columns: minmax(0, 1fr); }
   .run-actions { justify-content: space-between; flex: 1 0 auto; }
-  .threshold-controls { flex-basis: 100%; gap: 7px; }
+  .threshold-controls, .timing-controls { flex-basis: 100%; gap: 7px; }
+  .timing-controls .field { max-width: none; }
   .admin-card .section-head { align-items: flex-start; }
   .heading { gap: 6px; }
   .review-head .help { font-size: 11px; }

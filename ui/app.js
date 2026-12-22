@@ -204,6 +204,7 @@ function updateStartButton() {
   const count = $('#run-count').valueAsNumber;
   const selected = view.selectedPins.size;
   const all = $('#select-all');
+  const concurrency = view.data?.concurrency ?? 1;
   const off = view.data.accounts.filter((a) => view.selectedPins.has(a.pin) && !a.on).length;
   const offHint = off ? `（含 ${off} 个已关闭账号）` : '';
   const available = document.querySelectorAll('#account-list input:enabled').length;
@@ -211,10 +212,10 @@ function updateStartButton() {
   all.checked = available > 0 && selected === available;
   all.indeterminate = selected > 0 && selected < available;
   const valid = $('#run-count').validity.valid;
-  $('#start-btn').disabled = view.creating || !selected || !valid;
+  $('#start-btn').disabled = view.creating || !selected || !valid || !view.data;
   $('#run-hint').textContent = !valid ? '每个账号的测试次数须为 1–10 的整数。'
-    : selected ? `已选 ${selected} 个账号${offHint}，共 ${selected * count} 次测试，将消耗真实额度。`
-    : available ? `${available} 个账号匹配当前配置。测试会消耗真实额度。`
+    : selected ? `已选 ${selected} 个账号${offHint}，共 ${selected * count} 次测试，最多同时运行 ${Math.min(selected * count, concurrency)} 项，将消耗真实额度。`
+    : available ? `${available} 个账号匹配当前配置。当前并发上限 ${concurrency}，测试会消耗真实额度。`
     : '没有匹配的账号，请检查模型和思考等级。';
 }
 
@@ -298,6 +299,28 @@ async function reapplyAccount(pin, button) {
   } finally { button.disabled = false; }
 }
 
+function timingAssessment(run) {
+  if (!run || run.status !== 'done' || run.durationMs === null || run.durationMs === undefined) return null;
+  const expected = view.data?.expectedSeconds ?? 90;
+  const tolerance = view.data?.toleranceSeconds ?? 30;
+  const low = Math.max(0, expected - tolerance);
+  const high = expected + tolerance;
+  const seconds = run.durationMs / 1000;
+  const actual = seconds.toFixed(1) + ' 秒';
+  if (seconds < low) return { tone: 'warn', label: '疑似降智 · 偏快', reason: `耗时 ${actual}，低于正常范围 ${low}–${high} 秒；仅为初判，请人工复核。` };
+  if (seconds > high) return { tone: 'warn', label: '疑似降智 · 偏慢', reason: `耗时 ${actual}，高于正常范围 ${low}–${high} 秒；仅为初判，请人工复核。` };
+  return { tone: 'ok', label: '耗时正常', reason: `耗时 ${actual}，在正常范围 ${low}–${high} 秒内；仅为初判，不替代人工评分。` };
+}
+
+function updateTimingHelp() {
+  if (!view.data) return;
+  const expected = view.data.expectedSeconds;
+  const tolerance = view.data.toleranceSeconds;
+  const low = Math.max(0, expected - tolerance);
+  const high = expected + tolerance;
+  $('#timing-help').textContent = `正常参考 ${expected} 秒，允许误差 ±${tolerance} 秒。耗时在 ${low}–${high} 秒内初判正常，范围外标记为疑似降智；仅供人工复核，不自动改分或开关账号。修改后自动保存。`;
+}
+
 function formatElapsed(ms) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
@@ -358,6 +381,12 @@ function renderRuns() {
       node('span', 'pill ' + statusTone(run), statusName(run)));
     const facts = node('div', 'facts');
     facts.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
+    const timing = timingAssessment(run);
+    if (timing) {
+      const badge = node('span', 'pill ' + timing.tone, timing.label);
+      badge.title = timing.reason;
+      facts.append(badge);
+    }
     facts.title = run.model;
     const busy = run.status === 'queued' || run.status === 'running';
     if (busy) {
@@ -409,6 +438,8 @@ function renderReviewMetaSection() {
   add('思考等级', run.effort || '默认（未传）');
   add('状态', statusName(run));
   add('耗时', formatDuration(run.durationMs));
+  const timing = timingAssessment(run);
+  add('耗时初判', timing ? timing.reason : '—');
   add('用量', usageText(run.usage));
   add('完成原因', run.finishReason || '—');
   add('题面', run.promptId);
@@ -557,8 +588,7 @@ function scoreFromInputs() {
   return n;
 }
 
-async function submitScore(event) {
-  event.preventDefault();
+async function submitScore() {
   if (!view.selectedRun || view.selectedRun.status !== 'done') return;
   const score = scoreFromInputs();
   if (score === null) { setInline($('#score-feedback'), '评分必须是 0–100 的整数。', 'error'); return; }
@@ -609,6 +639,72 @@ async function saveThreshold(button) {
   finally { button.disabled = false; }
 }
 
+async function saveConcurrency(input) {
+  const n = input.valueAsNumber;
+  if (!Number.isInteger(n) || n < 1 || n > 10) {
+    setInline($('#execution-feedback'), '并发数必须是 1–10 的整数。', 'error');
+    input.value = String(view.data?.concurrency ?? 1);
+    return;
+  }
+  if (view.data && n === view.data.concurrency) { setInline($('#execution-feedback'), ''); return; }
+  input.disabled = true;
+  try {
+    const result = await api('/api/settings', { concurrency: n });
+    view.data.concurrency = result.concurrency;
+    setInline($('#execution-feedback'), '并发数已保存；会立即影响后续调度和空闲槽位。', 'ok');
+    updateStartButton();
+    await refreshState();
+  } catch (error) { setInline($('#execution-feedback'), error.message, 'error'); input.value = String(view.data?.concurrency ?? 1); }
+  finally { input.disabled = false; }
+}
+
+async function saveTiming() {
+  const expectedInput = $('#expected-seconds');
+  const toleranceInput = $('#tolerance-seconds');
+  const expectedSeconds = expectedInput.valueAsNumber;
+  const toleranceSeconds = toleranceInput.valueAsNumber;
+  const validExpected = Number.isInteger(expectedSeconds) && expectedSeconds >= 1 && expectedSeconds <= 3600;
+  const validTolerance = Number.isInteger(toleranceSeconds) && toleranceSeconds >= 0 && toleranceSeconds <= 3600;
+  if (!validExpected || !validTolerance) {
+    setInline($('#timing-feedback'), '参考耗时须为 1–3600 秒，允许误差须为 0–3600 秒的整数。', 'error');
+    if (view.data) {
+      expectedInput.value = String(view.data.expectedSeconds);
+      toleranceInput.value = String(view.data.toleranceSeconds);
+    }
+    return;
+  }
+  if (view.data && expectedSeconds === view.data.expectedSeconds && toleranceSeconds === view.data.toleranceSeconds) {
+    setInline($('#timing-feedback'), '');
+    return;
+  }
+  expectedInput.disabled = true;
+  toleranceInput.disabled = true;
+  try {
+    const result = await api('/api/settings', { expectedSeconds, toleranceSeconds });
+    Object.assign(view.data, { expectedSeconds: result.expectedSeconds, toleranceSeconds: result.toleranceSeconds });
+    setInline($('#timing-feedback'), '时间设置已保存，结果卡片已按新范围重新初判。', 'ok');
+    updateTimingHelp();
+    renderRuns();
+    if (view.selectedRun) renderReviewMetaSection();
+    await refreshState();
+  } catch (error) {
+    setInline($('#timing-feedback'), error.message, 'error');
+    if (view.data) {
+      expectedInput.value = String(view.data.expectedSeconds);
+      toleranceInput.value = String(view.data.toleranceSeconds);
+    }
+  } finally { expectedInput.disabled = false; toleranceInput.disabled = false; }
+}
+
+function syncSettingInputs(data) {
+  for (const [selector, value] of [['#concurrency-input', data.concurrency], ['#expected-seconds', data.expectedSeconds], ['#tolerance-seconds', data.toleranceSeconds]]) {
+    const input = $(selector);
+    if (document.activeElement !== input && input.value !== String(value)) input.value = String(value);
+  }
+  updateTimingHelp();
+  updateStartButton();
+}
+
 async function restoreOwned(button) {
   const owned = view.data ? view.data.accounts.filter((a) => a.gate && a.gate.ownedOff).length : 0;
   if (!owned) { setInline($('#restore-feedback'), '没有由本插件关闭的账号。', ''); return; }
@@ -643,6 +739,7 @@ async function refreshState() {
   try {
     const data = await api('/api/state');
     view.data = data;
+    syncSettingInputs(data);
     view.selectedPins.forEach((pin) => { if (!data.accounts.some((a) => a.pin === pin)) view.selectedPins.delete(pin); });
     if (view.selectedRunId && !data.runs.some((r) => r.id === view.selectedRunId)) {
       $('#review-panel').close();
@@ -652,7 +749,8 @@ async function refreshState() {
       view.accountsSig = accountsSig;
       applyPickers();
     }
-    const runsSig = JSON.stringify(data.runs);
+    // The timing assessment is derived from these settings, so refresh cards on change.
+    const runsSig = JSON.stringify([data.runs, data.expectedSeconds, data.toleranceSeconds]);
     if (runsSig !== view.runsSig) { view.runsSig = runsSig; renderRuns(); }
     renderHeader();
     updateRestoreButton();
@@ -676,6 +774,8 @@ function bind() {
     showNotice('');
     if ($('#threshold-save').dataset.armed !== '1') setInline($('#threshold-feedback'), '');
     if ($('#restore-owned').dataset.armed !== '1') setInline($('#restore-feedback'), '');
+    setInline($('#execution-feedback'), '');
+    if (!$('#expected-seconds').disabled && !$('#tolerance-seconds').disabled) setInline($('#timing-feedback'), '');
     await refreshState();
   });
   $('#admin-toggle').addEventListener('click', () => toggleAdmin($('#admin-fields').hidden));
@@ -695,6 +795,9 @@ function bind() {
   $('#model-select').addEventListener('change', applyPickers);
   $('#effort-select').addEventListener('change', renderAccountList);
   $('#run-count').addEventListener('input', updateStartButton);
+  $('#concurrency-input').addEventListener('change', (event) => saveConcurrency(event.currentTarget));
+  $('#expected-seconds').addEventListener('change', saveTiming);
+  $('#tolerance-seconds').addEventListener('change', saveTiming);
   const threshold = $('#threshold-input');
   const range = $('#threshold-range');
   function editThreshold(event) {
@@ -711,7 +814,7 @@ function bind() {
     if (n !== null) $('#score-range').value = String(n);
   });
   $('#blind-toggle').addEventListener('change', () => { view.blind = $('#blind-toggle').checked; renderReviewMetaSection(); });
-  $('#score-form').addEventListener('submit', submitScore);
+  $('#score-save').addEventListener('click', submitScore);
   $('#review-close').addEventListener('click', () => $('#review-panel').close());
   $('#review-panel').addEventListener('close', clearReview);
   $('#threshold-save').addEventListener('click', (event) => saveThreshold(event.currentTarget));

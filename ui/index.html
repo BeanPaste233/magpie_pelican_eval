@@ -54,7 +54,9 @@ magpie gateway-key admin &lt;id&gt; local</pre>
       <label class="field"><span>模型</span><select id="model-select" disabled><option value="">读取模型中…</option></select></label>
       <label class="field"><span>思考等级</span><select id="effort-select" disabled><option value="">默认</option></select></label>
       <label class="field"><span>每个账号测试次数</span><input id="run-count" type="number" min="1" max="10" step="1" value="1" required></label>
+      <label class="field"><span>并发数</span><input id="concurrency-input" type="number" min="1" max="10" step="1" value="1" inputmode="numeric" title="同时执行的最大测试数（1–10），修改后自动保存"></label>
     </div>
+    <p id="execution-feedback" class="inline-status" role="status"></p>
     <div class="threshold-row">
       <div>
         <h3><label for="threshold-input">评分阈值</label></h3>
@@ -66,6 +68,17 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <button id="threshold-save" class="btn" type="button">保存阈值</button>
       </div>
     </div>
+    <div class="timing-row">
+      <div>
+        <h3><label for="expected-seconds">耗时初判</label></h3>
+        <p id="timing-help" class="help"></p>
+      </div>
+      <div class="timing-controls">
+        <label class="field"><span>参考耗时（秒）</span><input id="expected-seconds" type="number" min="1" max="3600" step="1" value="90" inputmode="numeric" title="正常生成一次的参考耗时，修改后自动保存"></label>
+        <label class="field"><span>允许误差（±秒）</span><input id="tolerance-seconds" type="number" min="0" max="3600" step="1" value="30" inputmode="numeric" title="相对参考耗时允许的正常波动，修改后自动保存"></label>
+      </div>
+    </div>
+    <p id="timing-feedback" class="inline-status" role="status"></p>
     <p id="threshold-feedback" class="inline-status" role="status"></p>
   </section>
 
@@ -122,7 +135,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
       <div class="review-side">
         <div class="section-head"><h3>评审信息</h3><label class="check-line"><input id="blind-toggle" type="checkbox">隐藏账号名</label></div>
         <dl id="review-meta" class="meta"></dl>
-        <form id="score-form" class="score-form">
+        <div id="score-form" class="score-form" role="group" aria-label="人工评分与调度">
           <div class="form-row">
             <div class="field grow"><span>人工评分（0–100）</span>
               <div class="score-inputs">
@@ -139,8 +152,8 @@ magpie gateway-key admin &lt;id&gt; local</pre>
             </label>
           </div>
           <label class="field"><span>备注</span><textarea id="score-note" rows="2" maxlength="1000" placeholder="例如：构图完整，车轮和鸟嘴清楚"></textarea></label>
-          <div class="action-line"><button id="score-save" class="btn primary" type="submit">保存评分并应用</button><span id="score-feedback" class="inline-status" role="status"></span></div>
-        </form>
+          <div class="action-line"><button id="score-save" class="btn primary" type="button">保存评分并应用</button><span id="score-feedback" class="inline-status" role="status"></span></div>
+        </div>
       </div>
     </div>
   </div>
