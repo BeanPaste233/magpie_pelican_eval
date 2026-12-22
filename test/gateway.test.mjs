@@ -115,3 +115,20 @@ test('other upstream JSON errors keep only their message and status, not the raw
     (error) => error instanceof GatewayError && error.rateLimited === false && error.status === 500 && /HTTP 500/.test(error.message) && error.message.includes('Upstream broke somewhere') && !error.message.includes('{') && !error.message.includes('server_error'),
   );
 });
+
+test('provider reset timestamps take priority over coarse retry hints', async () => {
+  const resetAt = Math.ceil((Date.now() + 120000) / 1000) * 1000;
+  const fetchImpl = async () => new Response(JSON.stringify({ error: {
+    message: 'Usage limit reached', type: 'rate_limit_exceeded', retry_after: 5, resets_at: new Date(resetAt).toISOString(),
+  } }), { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '10' } });
+  await assert.rejects(
+    requestPelican({ baseUrl: 'http://magpie.test', pin: 'codex/a', modelId: 'm', prompt: 'p', fetchImpl }),
+    (error) => error instanceof GatewayError && error.rateLimited && error.resetAt === resetAt && error.retryAfterMs > 110000 && error.retryAfterMs <= 122000,
+  );
+  const secondsReset = Math.ceil((Date.now() + 60000) / 1000);
+  const fetchSeconds = async () => new Response(JSON.stringify({ error: { message: 'quota exceeded', resetAt: secondsReset } }), { status: 429, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(
+    requestPelican({ baseUrl: 'http://magpie.test', pin: 'codex/a', modelId: 'm', prompt: 'p', fetchImpl: fetchSeconds }),
+    (error) => error instanceof GatewayError && error.resetAt === secondsReset * 1000,
+  );
+});

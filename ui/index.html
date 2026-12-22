@@ -82,6 +82,25 @@ magpie gateway-key admin &lt;id&gt; local</pre>
     <p id="threshold-feedback" class="inline-status" role="status"></p>
   </section>
 
+  <section id="recovery-config" class="card recovery-card" aria-labelledby="recovery-heading">
+    <div class="section-head">
+      <div class="heading">
+        <h2 id="recovery-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 9A7 7 0 0 1 18.5 7M17.9 15A7 7 0 0 1 5.5 17"/></svg>限额恢复复测</h2>
+        <span id="recovery-status" class="pill ok">已启用</span>
+      </div>
+    </div>
+    <p class="help">检测到限额后，到达记录的重置时间会为该账号自动跑一次测试；未提供重置时间时约 15 分钟后检查。成功后清除限额标记；若仍触发限额，会按新的重置时间重新等待，不会连续重试。复测配置会保存；模型选「自动」时沿用该账号最近一次测试的模型与思考等级。手动测试成功会取消尚未执行的自动复测。</p>
+    <div class="schedule-controls recovery-controls">
+      <label class="check-line schedule-enabled"><input type="checkbox" id="recovery-enabled" checked>启用自动复测</label>
+      <label class="field"><span>复测模型</span><select id="recovery-model"></select></label>
+      <label class="field"><span>思考等级</span><select id="recovery-effort"></select></label>
+      <button id="recovery-save" class="btn primary" type="button">保存复测配置</button>
+    </div>
+    <p id="recovery-summary" class="schedule-summary"></p>
+    <p id="recovery-last" class="help"></p>
+    <p id="recovery-feedback" class="inline-status" role="status"></p>
+  </section>
+
   <section id="schedule-config" class="card schedule-card" aria-labelledby="schedule-heading">
     <div class="section-head">
       <div class="heading">

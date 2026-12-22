@@ -60,6 +60,8 @@ const view = {
   creating: false,
   scheduleDirty: false,
   scheduleUnit: 'hours',
+  recoveryDirty: false,
+  recoverySig: '',
 };
 
 function node(tag, cls, text) {
@@ -174,17 +176,22 @@ function buildSelect(select, items, selectedValue, disabled) {
 
 // Configuration comes first. Keep provider-qualified model IDs distinct even
 // when two providers use the same display name.
-function applyPickers() {
-  if (!view.data) return;
-  const model = $('#model-select');
-  const effort = $('#effort-select');
+function collectModels() {
   const models = new Map();
-  for (const account of view.data.accounts) {
+  for (const account of view.data?.accounts || []) {
     for (const m of account.models) {
       if (!models.has(m.id)) models.set(m.id, { name: m.name, levels: new Set() });
       for (const level of m.reasoningLevels) models.get(m.id).levels.add(level);
     }
   }
+  return models;
+}
+
+function applyPickers() {
+  if (!view.data) return;
+  const model = $('#model-select');
+  const effort = $('#effort-select');
+  const models = collectModels();
   const items = [...models].map(([id, m]) => ({
     value: id, label: m.name && m.name !== id ? m.name + ' · ' + id : id,
   }));
@@ -265,8 +272,24 @@ function renderAccountList() {
     badges.append(node('span', 'pill ' + (account.state === 'degraded' ? 'bad' : 'ok'), stateName(account.state)));
     if (account.rateLimited) {
       const limitBadge = node('span', 'pill warn', '限额');
-      limitBadge.title = `最近触发限额：${formatTime(account.rateLimitAt)}。不会自动关闭账号；手动测试成功后清除标记。`;
+      const notes = [`最近触发限额：${formatTime(account.rateLimitAt)}`];
+      if (account.rateLimitResetAt) notes.push(`重置提示：${formatTime(account.rateLimitResetAt)}`);
+      if (account.recoveryPending) notes.push(`等待自动复测${account.recoveryDueAt ? '（预计 ' + formatTime(account.recoveryDueAt) + '）' : ''}`);
+      if (account.recoveryInFlight) notes.push('正在自动复测，成功后清除限额标记');
+      if (account.recoveryAttempts) notes.push(`已自动复测 ${account.recoveryAttempts} 次`);
+      if (!view.data?.recovery?.enabled) notes.push('自动恢复复测已停用，可手动复测');
+      notes.push('限额不会自动关闭账号或标为降智');
+      limitBadge.title = notes.join('；');
       badges.append(limitBadge);
+      if (account.recoveryInFlight) {
+        const activeBadge = node('span', 'pill active', '自动复测中');
+        activeBadge.title = '到达恢复检查时间，正在自动复测；成功后清除限额标记。';
+        badges.append(activeBadge);
+      } else if (account.recoveryPending) {
+        const waitBadge = node('span', 'pill active', '等待自动复测');
+        waitBadge.title = account.recoveryDueAt ? `预计 ${formatTime(account.recoveryDueAt)} 自动复测一次` : '等待自动复测一次';
+        badges.append(waitBadge);
+      }
     }
     top.append(cb, who, badges);
     const facts = node('div', 'facts');
@@ -279,6 +302,7 @@ function renderAccountList() {
     const context = [source, c && (c.modelName || c.model), c && (c.effort || '默认')].filter(Boolean);
     if (context.length) wrap.append(node('p', 'help', context.join(' · ')));
     if (account.note) wrap.append(node('p', 'help note', '备注 ' + account.note));
+    if (account.rateLimited && account.recoveryLastError) wrap.append(node('p', 'help error-text', '自动复测：' + account.recoveryLastError));
     const info = gateInfo(account);
     const gate = node('div', 'card-foot ' + (info.tone || ''));
     gate.append(node('span', '', info.text));
@@ -406,6 +430,7 @@ function buildHistoryRow(run) {
   head.append(node('span', 'history-time', formatTime(run.createdAt)),
     node('span', 'pill ' + statusTone(run), statusName(run)));
   if (run.source === 'schedule') head.append(node('span', 'pill neutral', '周期'));
+  else if (run.source === 'recovery') head.append(node('span', 'pill active', '自动复测'));
   const timing = timingBadge(run);
   if (timing) head.append(timing);
   info.append(head);
@@ -463,6 +488,7 @@ function renderRuns() {
     const title = node('div', 'result-title');
     title.append(node('h3', '', account?.label || run.accountLabel || pin));
     if (run.source === 'schedule') title.append(node('span', 'pill neutral', '周期'));
+    else if (run.source === 'recovery') title.append(node('span', 'pill active', '自动复测'));
     identity.append(title);
     const accountMeta = [account?.user, account?.providerName || run.provider, account?.plan].filter(Boolean).join(' · ');
     if (accountMeta) identity.append(node('span', 'help', accountMeta));
@@ -535,7 +561,7 @@ function renderReviewMetaSection() {
     meta.append(dt, dd);
   };
   add('账号', view.blind ? '匿名账号' : (run.accountLabel || run.accountPin));
-  add('来源', run.source === 'schedule' ? '周期测试' : '手动测试');
+  add('来源', run.source === 'schedule' ? '周期测试' : run.source === 'recovery' ? '限额恢复自动复测' : '手动测试');
   add('服务商', run.provider);
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
@@ -558,7 +584,9 @@ function renderReview() {
   renderReviewMetaSection();
   const limited = run.failureKind === 'rate_limit';
   setInline($('#review-status'), limited
-    ? '账号触发限额，本次没有可评分的回答，已标记为限额。可稍后手动复测，成功一次后清除标记。'
+    ? (run.source === 'recovery'
+      ? '自动恢复复测仍触发限额，没有可评分的回答；已按新的重置时间重新等待，不会连续重试。'
+      : '账号触发限额，本次没有可评分的回答，已标记为限额。到期会自动复测一次，也可手动复测，成功后清除标记。')
     : run.status === 'done'
       ? (run.reviewSource === 'timing' && run.reviewScore === 0
         ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
@@ -809,6 +837,92 @@ async function saveTiming() {
 
 
 
+function recoveryModelLabel(id, models) {
+  const m = models.get(id);
+  if (!m) return id;
+  return m.name && m.name !== id ? m.name + ' · ' + id : (m.name || id);
+}
+
+function renderRecoveryEffortOptions(models, selected = '') {
+  const modelId = $('#recovery-model').value;
+  const target = $('#recovery-effort');
+  if (!modelId) {
+    buildSelect(target, [{ value: '', label: '同上次测试' }], '', true);
+    return;
+  }
+  const model = models.get(modelId);
+  if (!model) {
+    buildSelect(target, [{ value: selected || '', label: (selected || '默认') + '（当前不可用）' }], selected || '', true);
+    return;
+  }
+  const levels = [...model.levels];
+  buildSelect(target, [{ value: '', label: '默认' }, ...levels.map((level) => ({ value: level, label: level }))], selected, levels.length === 0);
+}
+
+function renderRecoveryInfo() {
+  const recovery = view.data?.recovery;
+  if (!recovery) return;
+  const badge = $('#recovery-status');
+  badge.textContent = recovery.enabled ? '已启用' : '未启用';
+  badge.className = 'pill ' + (recovery.enabled ? 'ok' : 'neutral');
+  const models = collectModels();
+  const parts = ['每个恢复账号自动测 1 次'];
+  if (recovery.modelId) {
+    parts.push('模型：' + recoveryModelLabel(recovery.modelId, models));
+    parts.push('思考等级：' + (recovery.effort || '默认'));
+  } else {
+    parts.push('模型：自动沿用该账号最近一次测试');
+    parts.push('思考等级：同上次测试');
+  }
+  if (recovery.pendingCount) parts.push('等待 ' + recovery.pendingCount + ' 个账号');
+  if (recovery.inFlightCount) parts.push('复测中 ' + recovery.inFlightCount + ' 个');
+  $('#recovery-summary').textContent = parts.join(' · ');
+  const notes = [];
+  if (recovery.lastRunAt) notes.push('上次自动复测 ' + formatTime(recovery.lastRunAt));
+  if (recovery.lastError) notes.push('最近提示：' + recovery.lastError);
+  else if (!recovery.enabled) notes.push('已停用：到期不会自动测试，仍可手动复测。');
+  else notes.push('保存后重启仍保留；到期巡检会自动运行，不依赖页面保持打开。');
+  $('#recovery-last').textContent = notes.join(' · ');
+  $('#recovery-last').className = 'help' + (recovery.lastError ? ' error-text' : '');
+}
+
+function syncRecoveryControls() {
+  const recovery = view.data?.recovery;
+  if (!recovery) return;
+  renderRecoveryInfo();
+  if (view.recoveryDirty) return;
+  const models = collectModels();
+  const sig = JSON.stringify([recovery.enabled, recovery.modelId, recovery.effort, [...models].map(([id, m]) => [id, m.name, [...m.levels]])]);
+  if (sig === view.recoverySig) return;
+  view.recoverySig = sig;
+  $('#recovery-enabled').checked = recovery.enabled;
+  const items = [{ value: '', label: '自动 · 沿用该账号最近一次测试' }];
+  for (const [id] of models) items.push({ value: id, label: recoveryModelLabel(id, models) });
+  if (recovery.modelId && !models.has(recovery.modelId)) items.push({ value: recovery.modelId, label: recovery.modelId + '（当前不可用）' });
+  buildSelect($('#recovery-model'), items, recovery.modelId, false);
+  renderRecoveryEffortOptions(models, recovery.effort || '');
+}
+
+async function saveRecovery() {
+  const button = $('#recovery-save');
+  const enabled = $('#recovery-enabled').checked;
+  const modelId = $('#recovery-model').value;
+  const effort = modelId ? ($('#recovery-effort').value || null) : null;
+  button.disabled = true;
+  setInline($('#recovery-feedback'), '正在保存恢复复测配置…', '');
+  try {
+    const result = await api('/api/recovery', { enabled, modelId, effort });
+    view.data.recovery = result.recovery;
+    view.recoveryDirty = false;
+    view.recoverySig = '';
+    syncRecoveryControls();
+    setInline($('#recovery-feedback'), enabled ? '恢复复测配置已保存。' : '自动恢复复测已停用。', 'ok');
+    await refreshState();
+  } catch (error) {
+    setInline($('#recovery-feedback'), error.message, 'error');
+  } finally { button.disabled = false; }
+}
+
 function formatInterval(minutes) {
   if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440} 天`;
   if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} 小时`;
@@ -924,6 +1038,7 @@ function syncSettingInputs(data) {
   updateTimingHelp();
   updateStartButton();
   renderSchedule();
+  syncRecoveryControls();
 }
 
 async function restoreOwned(button) {
@@ -997,6 +1112,10 @@ function bind() {
     if ($('#restore-owned').dataset.armed !== '1') setInline($('#restore-feedback'), '');
     setInline($('#execution-feedback'), '');
     if (!$('#min-seconds').disabled && !$('#max-seconds').disabled) setInline($('#timing-feedback'), '');
+    setInline($('#recovery-feedback'), '');
+    view.recoveryDirty = false;
+    view.recoverySig = '';
+    syncRecoveryControls();
     if (!$('#schedule-save').disabled) {
       view.scheduleDirty = false;
       if (view.data?.schedule) syncScheduleControls(view.data.schedule);
@@ -1032,6 +1151,11 @@ function bind() {
   $('#concurrency-input').addEventListener('change', (event) => saveConcurrency(event.currentTarget));
   $('#min-seconds').addEventListener('change', saveTiming);
   $('#max-seconds').addEventListener('change', saveTiming);
+  const markRecoveryDirty = () => { view.recoveryDirty = true; setInline($('#recovery-feedback'), ''); renderRecoveryInfo(); };
+  $('#recovery-enabled').addEventListener('change', markRecoveryDirty);
+  $('#recovery-model').addEventListener('change', () => { renderRecoveryEffortOptions(collectModels(), ''); markRecoveryDirty(); });
+  $('#recovery-effort').addEventListener('change', markRecoveryDirty);
+  $('#recovery-save').addEventListener('click', saveRecovery);
   const markScheduleDirty = () => { view.scheduleDirty = true; setInline($('#schedule-feedback'), ''); };
   $('#schedule-enabled').addEventListener('change', () => { markScheduleDirty(); updateScheduleButtonLabel(); });
   $('#schedule-interval').addEventListener('input', markScheduleDirty);

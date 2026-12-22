@@ -11,6 +11,7 @@ const chrome = args.find((arg) => !arg.startsWith('--')) || process.env.CHROME_P
   (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : '/usr/bin/google-chrome');
 const screenshots = args.includes('--screenshots');
 const allowFastTimer = (h) => h.call('/api/settings', { minSeconds: 0, maxSeconds: 86400 });
+const acct = (state, pin) => state.accounts.find((a) => a.pin === pin);
 const cleanups = [];
 const t = { after: (fn) => cleanups.push(fn) };
 let browser;
@@ -25,7 +26,7 @@ try {
   await page.goto(h.base + '/?theme=light', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.querySelectorAll('#account-list input[type=checkbox]').length === 3);
   const headings = await page.locator('main h2, .threshold-row h3').allTextContents();
-  if (headings.join('/') !== '调度联动/鹈鹕测试配置/评分阈值/周期测试/测试结果/账号状态') throw new Error('unexpected layout: ' + headings.join('/'));
+  if (headings.join('/') !== '调度联动/鹈鹕测试配置/评分阈值/限额恢复复测/周期测试/测试结果/账号状态') throw new Error('unexpected layout: ' + headings.join('/'));
   if (await page.locator('#test-config input[type=checkbox]').count()) throw new Error('account checkboxes in configuration');
   if (await page.locator('#model-select').isDisabled()) throw new Error('model selection requires an account');
   if (await page.locator('#admin-fields').isVisible()) throw new Error('configured key field should be collapsed');
@@ -466,6 +467,88 @@ try {
   if ((await limited.getState()).accounts.find((a) => a.pin === 'codex/acct-a').rateLimited !== false) throw new Error('successful retest should clear limited marker');
   await limitedPage.close();
 
+  // Recovery configuration is saved and its automatic test runs when the reset arrives.
+  const recoveryClock = { now: Date.UTC(2026, 11, 22, 19, 0, 0) };
+  const recovery = await makeHarness(t, { now: () => recoveryClock.now, scheduleSweepMs: 25 });
+  await allowFastTimer(recovery);
+  let recoveryLimited = true;
+  let holdRecovery = false;
+  let releaseHeldRecovery;
+  recovery.fake.setChatHandler(async (call, res) => {
+    if (recoveryLimited) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+      res.end(JSON.stringify({ error: { message: 'usage limit RAW_RECOVERY_UI', code: 'usage_limit_reached' } }));
+      return;
+    }
+    if (holdRecovery) await new Promise((resolve) => { releaseHeldRecovery = resolve; });
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  t.after(() => { releaseHeldRecovery?.(); });
+  const recoveryPage = await browser.newPage({ viewport: { width: 1280, height: 1250 } });
+  recoveryPage.setDefaultTimeout(8000);
+  await recoveryPage.goto(recovery.base + '/?theme=light');
+  await recoveryPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3 && document.querySelector('#recovery-model option')?.value === '');
+  if (await recoveryPage.isChecked('#recovery-enabled') !== true) throw new Error('recovery testing should default to enabled');
+  if (await recoveryPage.inputValue('#recovery-model') !== '' || !(await recoveryPage.isDisabled('#recovery-effort'))) throw new Error('default auto recovery should inherit last test settings');
+  if (!(await recoveryPage.locator('#recovery-summary').textContent()).includes('每个恢复账号自动测 1 次')) throw new Error('missing recovery summary');
+  await recoveryPage.selectOption('#recovery-model', 'codex/gpt-5.5');
+  await recoveryPage.selectOption('#recovery-effort', 'low');
+  await recoveryPage.click('#recovery-save');
+  await recoveryPage.waitForFunction(() => document.querySelector('#recovery-feedback')?.textContent.includes('恢复复测配置已保存'));
+  let recoveryState = await recovery.getState();
+  if (recoveryState.recovery.modelId !== 'codex/gpt-5.5' || recoveryState.recovery.effort !== 'low' || recoveryState.recovery.enabled !== true) throw new Error('recovery configuration did not persist');
+  const recoverySummary = await recoveryPage.locator('#recovery-summary').textContent();
+  if (!recoverySummary.includes('codex/gpt-5.5') || !recoverySummary.includes('思考等级：low')) throw new Error('saved recovery summary mismatch: ' + recoverySummary);
+  await recoveryPage.reload({ waitUntil: 'domcontentloaded' });
+  await recoveryPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
+  await recoveryPage.waitForFunction(() => document.querySelector('#recovery-model')?.value === 'codex/gpt-5.5' && document.querySelector('#recovery-effort')?.value === 'low');
+  await recoveryPage.selectOption('#model-select', 'codex/gpt-5.5');
+  await recoveryPage.selectOption('#effort-select', 'high');
+  await recoveryPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
+  await recoveryPage.click('#start-btn');
+  await recoveryPage.waitForFunction(() => {
+    const entry = document.querySelector('.result-entry .result-main');
+    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
+    const wait = [...(account?.querySelectorAll('.account-badges .pill') || [])].find((el) => el.textContent === '等待自动复测');
+    return entry?.textContent.includes('限额') && Boolean(wait);
+  });
+  const waitingShot = await recoveryPage.screenshot({ path: '.test-tmp/ui-recovery-waiting.png', fullPage: true });
+  recoveryState = await recovery.getState();
+  if (recoveryState.recovery.pendingCount !== 1 || !acct(recoveryState, 'codex/acct-a').recoveryPending) throw new Error('limited account should wait for automatic recovery');
+  recoveryLimited = false;
+  holdRecovery = true;
+  recoveryClock.now += 60000;
+  recoveryState = await waitFor(async () => {
+    const s = await recovery.getState();
+    const run = s.runs.find((r) => r.source === 'recovery');
+    return run?.status === 'running' && acct(s, 'codex/acct-a').recoveryInFlight ? s : null;
+  });
+  if (recovery.fake.chatCalls.length !== 2) throw new Error('recovery test did not send exactly one extra request');
+  await recoveryPage.waitForFunction(() => {
+    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
+    const badge = [...(account?.querySelectorAll('.account-badges .pill') || [])].find((el) => el.textContent === '自动复测中');
+    return Boolean(badge) && document.querySelector('.result-entry .result-main')?.textContent.includes('自动复测');
+  });
+  await recoveryPage.screenshot({ path: '.test-tmp/ui-recovery-inflight.png', fullPage: true });
+  releaseHeldRecovery();
+  await recoveryPage.waitForFunction(() => {
+    const account = [...document.querySelectorAll('.account-item')].find((el) => el.textContent.includes('Codex A'));
+    const main = document.querySelector('.result-entry .result-main');
+    return !account?.querySelector('.account-badges .pill.warn') && !account?.textContent.includes('自动复测中') && main?.textContent.includes('自动复测') && main?.textContent.includes('已评分 · 60 分');
+  });
+  recoveryState = await recovery.getState();
+  const recoveredA = acct(recoveryState, 'codex/acct-a');
+  const autoRun = recoveryState.runs.find((r) => r.source === 'recovery');
+  if (recoveredA.rateLimited || recoveredA.recoveryAttempts !== 1 || autoRun.status !== 'done' || autoRun.reviewScore !== 60) throw new Error('automatic recovery result did not clear the limit marker');
+  const recCalls = recovery.fake.chatCalls;
+  if (recCalls.length !== 2 || recCalls[1].body.model !== 'codex/gpt-5.5' || recCalls[1].body.reasoning_effort !== 'low') throw new Error('recovery test did not use the saved model/effort');
+  if (recCalls[0].body.reasoning_effort !== 'high') throw new Error('manual test should have used the separately selected high effort');
+  if ((await recoveryPage.locator('body').textContent()).includes('RAW_RECOVERY_UI')) throw new Error('raw limited response leaked into recovery UI');
+  await recoveryPage.locator('.history-toggle').click();
+  if (!(await recoveryPage.locator('.history-run').first().textContent()).includes('限额')) throw new Error('older limited manual run missing from recovery account history');
+  await recoveryPage.close();
+
   // Simulate the magpie web page.service proxy under a path prefix. Every
   // asset and API call must stay relative to the service URL.
   const prefix = '/magpie/_magpie/service/proxytoken';
@@ -516,7 +599,7 @@ try {
     }
   }
 
-  console.log('UI smoke passed: key setup, configuration, matching accounts, account entries, per-account history, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
+  console.log('UI smoke passed: key setup, configuration, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

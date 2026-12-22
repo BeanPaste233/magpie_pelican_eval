@@ -758,6 +758,24 @@ test('saved hour schedules migrate to minutes without changing their timing', ()
   const invalid = normaliseState({ settings: { minSeconds: 200, maxSeconds: 100 } });
   assert.equal(invalid.settings.minSeconds, 60);
   assert.equal(invalid.settings.maxSeconds, 120);
+  const legacyState = normaliseState({
+    settings: {}, schedule: {},
+    accounts: { 'codex/acct-a': { rateLimitAt: 1000, rateLimitResetAt: 5000 }, 'codex/acct-b': { rateLimitAt: 1000, rateLimitResetAt: null } },
+  });
+  assert.deepEqual(legacyState.recovery, { enabled: true, modelId: '', effort: null, lastRunAt: null, lastError: null });
+  assert.equal(legacyState.accounts['codex/acct-a'].recoveryPending, true);
+  assert.equal(legacyState.accounts['codex/acct-a'].recoveryDueAt, 5000);
+  assert.equal(legacyState.accounts['codex/acct-b'].recoveryPending, true);
+  assert.equal(legacyState.accounts['codex/acct-b'].recoveryDueAt, 1000);
+  const disabledLegacy = normaliseState({ recovery: { enabled: false }, accounts: { 'codex/acct-a': { rateLimitAt: 1000, rateLimitResetAt: 5000 } } });
+  assert.equal(disabledLegacy.recovery.enabled, false);
+  assert.equal(disabledLegacy.accounts['codex/acct-a'].recoveryPending, false);
+  assert.equal(disabledLegacy.accounts['codex/acct-a'].recoveryDueAt, null);
+  const configured = normaliseState({ recovery: { enabled: true, modelId: 'codex/gpt-5.5', effort: 'high', lastRunAt: 77, lastError: 'old' } });
+  assert.equal(configured.recovery.modelId, 'codex/gpt-5.5');
+  assert.equal(configured.recovery.effort, 'high');
+  assert.equal(configured.recovery.lastRunAt, 77);
+  assert.equal(configured.recovery.lastError, 'old');
 });
 
 test('fast completed run automatically gets zero, degrades and stops scheduling; manual re-score can restore it', async (t) => {
@@ -896,11 +914,19 @@ test('rate-limited account gets a compact marker, clean failed run, clears on su
   a = acct(state, 'codex/acct-a');
   assert.equal(a.rateLimited, false);
   assert.equal(a.rateLimitAt, null);
+  assert.equal(a.recoveryPending, false);
+  assert.equal(a.recoveryDueAt, null);
+  const callsBeforeDue = h.fake.chatCalls.length;
   clock = Math.max(clock, state.schedule.nextRunAt);
   ticked = await h.svc.tickSchedule();
   assert.equal(ticked.ok, true);
   assert.equal(ticked.created, 2);
   assert.equal(ticked.skipped, 0);
+  assert.equal(ticked.recovery.created, 0);
+  await waitFor(() => h.fake.chatCalls.length === callsBeforeDue + 2);
+  state = await h.getState();
+  assert.equal(state.runs.filter((r) => r.source === 'recovery').length, 0);
+  assert.equal(h.fake.chatCalls.length, callsBeforeDue + 2);
 });
 
 test('a queued periodic run is skipped when its account becomes rate-limited before dispatch', async (t) => {
@@ -956,4 +982,293 @@ test('a queued periodic run is skipped when its account becomes rate-limited bef
   heldA.shift()();
   await waitFor(async () => (await h.getState()).runs.every((r) => ['done', 'failed', 'cancelled'].includes(r.status)));
   assert.equal(h.fake.chatCalls.length, 3);
+});
+
+test('a limited account automatically runs one recovery test when reset is due, inheriting its last configuration', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 14, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
+  let limited = true;
+  h.fake.setChatHandler(async (call, res) => {
+    if (limited) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' });
+      res.end(JSON.stringify({ error: { message: 'usage limit RAW_RECOVERY', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  const first = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'high', count: 1 });
+  assert.equal(first.runs[0].failureKind, 'rate_limit');
+  let state = await h.getState();
+  assert.deepEqual({ enabled: state.recovery.enabled, modelId: state.recovery.modelId, effort: state.recovery.effort, pendingCount: state.recovery.pendingCount, inFlightCount: state.recovery.inFlightCount }, { enabled: true, modelId: '', effort: null, pendingCount: 1, inFlightCount: 0 });
+  let a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, true);
+  assert.equal(a.recoveryPending, true);
+  assert.equal(a.recoveryDueAt, clock + 120000);
+  assert.equal(a.rateLimitResetAt, clock + 120000);
+  assert.equal(a.recoveryAttempts, 0);
+  assert.equal(a.recoveryInFlight, false);
+  let ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 0);
+  assert.equal(ticked.reason, 'not-due');
+  clock += 119999;
+  ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 0);
+  assert.equal(h.fake.chatCalls.length, 1);
+  limited = false;
+  clock += 1;
+  ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 1);
+  assert.equal(ticked.runIds.length, 1);
+  const recoveryId = ticked.runIds[0];
+  state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.find((r) => r.id === recoveryId).status === 'done' ? s : null;
+  });
+  const recoveryRun = state.runs.find((r) => r.id === recoveryId);
+  assert.equal(recoveryRun.source, 'recovery');
+  assert.equal(recoveryRun.accountPin, 'codex/acct-a');
+  assert.equal(recoveryRun.model, 'codex/gpt-5.5');
+  assert.equal(recoveryRun.effort, 'high');
+  assert.equal(recoveryRun.reviewScore, 60);
+  assert.equal(recoveryRun.reviewSource, 'timing');
+  assert.equal(h.fake.chatCalls.length, 2);
+  assert.equal(h.fake.chatCalls[1].body.model, 'codex/gpt-5.5');
+  assert.equal(h.fake.chatCalls[1].body.reasoning_effort, 'high');
+  assert.equal(h.fake.chatCalls[1].headers['x-magpie-account'], 'codex/acct-a');
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, false);
+  assert.equal(a.rateLimitAt, null);
+  assert.equal(a.recoveryPending, false);
+  assert.equal(a.recoveryInFlight, false);
+  assert.equal(a.recoveryAttempts, 1);
+  assert.equal(a.recoveryLastAttemptAt, clock);
+  assert.equal(a.recoveryLastError, null);
+  assert.equal(state.recovery.lastRunAt, clock);
+  assert.equal(state.recovery.lastError, null);
+  assert.equal(h.fake.adminCalls.length, 0);
+  assert.equal(JSON.stringify(state).includes('RAW_RECOVERY'), false);
+  ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 0);
+  assert.equal(h.fake.chatCalls.length, 2);
+});
+
+test('a recovery test that is still rate-limited rearms itself for the next reset instead of spamming', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 15, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
+  let limited = true;
+  h.fake.setChatHandler(async (call, res) => {
+    if (limited) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' });
+      res.end(JSON.stringify({ error: { message: 'weekly quota exhausted RAW_STILL_LIMITED', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  clock += 120000;
+  let ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 1);
+  const firstRecovery = ticked.runIds[0];
+  let state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.find((r) => r.id === firstRecovery).status === 'failed' ? s : null;
+  });
+  const failedRun = state.runs.find((r) => r.id === firstRecovery);
+  assert.equal(failedRun.source, 'recovery');
+  assert.equal(failedRun.failureKind, 'rate_limit');
+  assert.equal(failedRun.reviewScore, null);
+  let a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, true);
+  assert.equal(a.recoveryPending, true);
+  assert.equal(a.recoveryInFlight, false);
+  assert.equal(a.recoveryDueAt, clock + 120000);
+  assert.equal(a.rateLimitResetAt, clock + 120000);
+  assert.equal(a.recoveryAttempts, 1);
+  assert.equal(h.fake.chatCalls.length, 2);
+  clock += 119999;
+  ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 0);
+  assert.equal(h.fake.chatCalls.length, 2);
+  limited = false;
+  clock += 1;
+  ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 1);
+  const secondRecovery = ticked.runIds[0];
+  state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.find((r) => r.id === secondRecovery).status === 'done' ? s : null;
+  });
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, false);
+  assert.equal(a.recoveryPending, false);
+  assert.equal(a.recoveryInFlight, false);
+  assert.equal(a.recoveryAttempts, 2);
+  assert.equal(h.fake.chatCalls.length, 3);
+  assert.equal(state.runs.filter((r) => r.source === 'recovery').length, 2);
+  ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 0);
+  assert.equal(h.fake.chatCalls.length, 3);
+});
+
+test('saved recovery configuration validates, chooses an explicit model/effort, and survives restart', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
+  let state = await h.getState();
+  assert.equal(state.recovery.modelId, '');
+  assert.equal(state.recovery.effort, null);
+  const badModel = await h.request('/api/recovery', { enabled: true, modelId: 'codex/not-a-model', effort: null });
+  assert.equal(badModel.status, 400);
+  const badEffort = await h.request('/api/recovery', { enabled: true, modelId: 'codex/gpt-5.5', effort: 'bogus' });
+  assert.equal(badEffort.status, 400);
+  assert.equal((await h.getState()).recovery.modelId, '');
+  const saved = await h.call('/api/recovery', { enabled: true, modelId: 'codex/gpt-5.5', effort: 'low' });
+  assert.equal(saved.recovery.enabled, true);
+  assert.equal(saved.recovery.modelId, 'codex/gpt-5.5');
+  assert.equal(saved.recovery.effort, 'low');
+  let calls = 0;
+  h.fake.setChatHandler(async (call, res) => {
+    calls++;
+    if (calls === 1) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '300' });
+      res.end(JSON.stringify({ error: { message: 'usage limit RAW_CONFIG', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: 'high', count: 1 });
+  state = await h.getState();
+  assert.equal(acct(state, 'codex/acct-a').recoveryPending, true);
+  assert.equal(acct(state, 'codex/acct-a').recoveryDueAt, clock + 300000);
+  await h.svc.close();
+  const svc2 = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, env: { MAGPIE_PELICAN_ADMIN_KEY: 'test-admin-key' }, log: () => {}, now: () => clock });
+  await withTestPort((port) => svc2.listen(port));
+  t.after(async () => { try { await svc2.close(); } catch {} });
+  const readState = async () => {
+    const response = await fetch('http://127.0.0.1:' + svc2.port + '/api/state', { headers: { 'x-pelican-token': svc2.token } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  state = await readState();
+  assert.equal(state.recovery.enabled, true);
+  assert.equal(state.recovery.modelId, 'codex/gpt-5.5');
+  assert.equal(state.recovery.effort, 'low');
+  assert.equal(acct(state, 'codex/acct-a').rateLimited, true);
+  assert.equal(acct(state, 'codex/acct-a').recoveryPending, true);
+  assert.equal(acct(state, 'codex/acct-a').recoveryDueAt, clock + 300000);
+  clock += 299999;
+  assert.equal((await svc2.tickRecovery()).created, 0);
+  clock += 1;
+  const ticked = await svc2.tickRecovery();
+  assert.equal(ticked.created, 1);
+  const id = ticked.runIds[0];
+  state = await waitFor(async () => {
+    const s = await readState();
+    return s.runs.find((r) => r.id === id).status === 'done' ? s : null;
+  });
+  const recoveryRun = state.runs.find((r) => r.id === id);
+  assert.equal(recoveryRun.source, 'recovery');
+  assert.equal(recoveryRun.model, 'codex/gpt-5.5');
+  assert.equal(recoveryRun.effort, 'low');
+  assert.equal(recoveryRun.reviewScore, 60);
+  assert.equal(h.fake.chatCalls.length, 2);
+  assert.equal(h.fake.chatCalls[1].body.model, 'codex/gpt-5.5');
+  assert.equal(h.fake.chatCalls[1].body.reasoning_effort, 'low');
+  assert.equal(acct(state, 'codex/acct-a').rateLimited, false);
+  assert.equal(acct(state, 'codex/acct-a').recoveryAttempts, 1);
+});
+
+test('disabling automatic recovery keeps manual-only expiry; re-enabling re-arms existing limited accounts', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 17, 0, 0);
+  const h = await makeHarness(t, { now: () => clock });
+  await allowFastTimer(h);
+  let limited = true;
+  h.fake.setChatHandler(async (call, res) => {
+    if (limited) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+      res.end(JSON.stringify({ error: { message: 'usage limit RAW_DISABLED', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  let saved = await h.call('/api/recovery', { enabled: false, modelId: '', effort: null });
+  assert.equal(saved.recovery.enabled, false);
+  await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  let state = await h.getState();
+  let a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, true);
+  assert.equal(a.recoveryPending, false);
+  assert.equal(a.recoveryDueAt, null);
+  assert.equal((await h.svc.tickRecovery()).created, 0);
+  assert.equal(h.fake.chatCalls.length, 1);
+  clock += 60000;
+  state = await h.getState();
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, false);
+  assert.equal((await h.svc.tickRecovery()).created, 0);
+  assert.equal(h.fake.chatCalls.length, 1);
+  // A new limited episode while disabled is manual-only. Saving enabled arms it.
+  await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  state = await h.getState();
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, true);
+  assert.equal(a.recoveryPending, false);
+  assert.equal(a.rateLimitResetAt, clock + 60000);
+  saved = await h.call('/api/recovery', { enabled: true, modelId: 'codex/gpt-5.5', effort: 'medium' });
+  assert.equal(saved.recovery.enabled, true);
+  assert.equal(saved.changed, 1);
+  state = await h.getState();
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.recoveryPending, true);
+  assert.equal(a.recoveryDueAt, clock + 60000);
+  clock += 60000;
+  limited = false;
+  const ticked = await h.svc.tickRecovery();
+  assert.equal(ticked.created, 1);
+  state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.find((r) => r.id === ticked.runIds[0]).status === 'done' ? s : null;
+  });
+  a = acct(state, 'codex/acct-a');
+  assert.equal(a.rateLimited, false);
+  assert.equal(a.recoveryAttempts, 1);
+  assert.equal(h.fake.chatCalls.length, 3);
+  assert.equal(h.fake.chatCalls[2].body.model, 'codex/gpt-5.5');
+  assert.equal(h.fake.chatCalls[2].body.reasoning_effort, 'medium');
+});
+
+test('background sweep automatically launches a recovery test when the reset time arrives', async (t) => {
+  let clock = Date.UTC(2026, 11, 22, 18, 0, 0);
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 20 });
+  await allowFastTimer(h);
+  let limited = true;
+  h.fake.setChatHandler(async (call, res) => {
+    if (limited) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+      res.end(JSON.stringify({ error: { message: 'usage limit RAW_SWEEP', code: 'usage_limit_reached' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-magpie-provider': 'codex' });
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5', effort: null, count: 1 });
+  limited = false;
+  clock += 60000;
+  const state = await waitFor(async () => {
+    const s = await h.getState();
+    return s.runs.find((r) => r.source === 'recovery')?.status === 'done' ? s : null;
+  }, 4000);
+  const auto = state.runs.find((r) => r.source === 'recovery');
+  assert.equal(auto.accountPin, 'codex/acct-a');
+  assert.equal(auto.reviewScore, 60);
+  assert.equal(state.runs.filter((r) => r.source === 'recovery').length, 1);
+  assert.equal(acct(state, 'codex/acct-a').rateLimited, false);
+  assert.equal(acct(state, 'codex/acct-a').recoveryAttempts, 1);
+  assert.equal(h.fake.chatCalls.length, 2);
 });
