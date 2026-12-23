@@ -56,6 +56,7 @@ const view = {
   rows: [],
   filter: 'all',
   refreshing: null,
+  connectionFailures: 0,
   blind: false,
   creating: false,
   dirty: false,
@@ -132,22 +133,68 @@ function setInline(target, text, kind) {
   target.className = 'inline-status' + (kind ? ' ' + kind : '');
 }
 
+function serviceRoot() {
+  const root = new URL('./', location.href);
+  root.search = location.search;
+  return root;
+}
+
+function connectionStatus(message, expired = false) {
+  $('#connection').hidden = !message;
+  $('#connection-text').textContent = message || '';
+  $('#reopen').hidden = !expired;
+}
+
+let pendingWrites = 0;
 async function api(path, body) {
-  const init = { method: body === undefined ? 'GET' : 'POST', headers: { 'x-pelican-token': TOKEN } };
-  if (body !== undefined) {
+  const write = body !== undefined;
+  const init = { method: write ? 'POST' : 'GET', headers: { 'x-pelican-token': TOKEN }, redirect: 'error' };
+  if (write) {
     init.headers['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
+    pendingWrites++;
+  } else init.signal = AbortSignal.timeout(path === '/api/state' ? 8000 : 20000);
+  try {
+    // Keep Magpie Web's proxy prefix. Bound both headers and body reads.
+    const res = await fetch('.' + path, init);
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch {}
+    if (!res.ok) {
+      const error = new Error(data?.error || `请求失败（HTTP ${res.status}）`);
+      error.status = res.status;
+      error.expired = res.status === 403 && data?.code === 'PAGE_EXPIRED';
+      error.unreachable = !data && [502, 503, 504].includes(res.status);
+      throw error;
+    }
+    if (!data || typeof data !== 'object') throw new Error('插件服务返回的数据格式不正确');
+    return data;
+  } catch (error) {
+    if (error.status && !(write && error.unreachable)) throw error;
+    if (write) throw new Error('未收到操作确认，请先刷新核对结果，避免重复提交。');
+    if (init.signal.aborted) throw new Error('插件服务响应超时');
+    if (!(error instanceof TypeError)) throw error;
+    throw Object.assign(new Error('插件服务连接中断'), { unreachable: true });
+  } finally { if (write) pendingWrites--; }
+}
+
+let nextWake = 0;
+async function readPageState() {
+  for (let attempt = 0; ; attempt++) {
+    try { return await api('/api/state'); }
+    catch (error) {
+      if (!error.unreachable || attempt >= 2) throw error;
+      if (attempt === 1 && Date.now() >= nextWake) {
+        // Only the root wakes a stopped Magpie Web plugin host. The sandbox
+        // cannot read this HTML. Keep the current page until the API replies.
+        nextWake = Date.now() + 15000;
+        try {
+          await fetch(serviceRoot(), { mode: 'no-cors', cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(5000) });
+        } catch {}
+      }
+      await new Promise(resolve => setTimeout(resolve, attempt ? 900 : 350));
+    }
   }
-  // Relative to the page's current directory: under magpie web the service is
-  // mounted behind a path prefix, so a leading / would escape the prefix.
-  const target = path.startsWith('/') ? '.' + path : path;
-  let res;
-  try { res = await fetch(target, init); }
-  catch (error) { throw new Error('无法连接插件本地服务：' + (error && error.message ? error.message : error)); }
-  let data = null;
-  try { data = await res.json(); } catch {}
-  if (!res.ok) throw new Error((data && data.error) || ('请求失败（HTTP ' + res.status + '）'));
-  return data;
 }
 
 function buildSelect(select, items, selectedValue, disabled) {
@@ -500,7 +547,10 @@ async function saveConfig() {
     setDirty(false);
     view.configSig = null;
     view.signature = null;
-    if (!await refreshState()) return;
+    if (!await refreshState(true)) {
+      setInline(feedback, '设置已保存，正在等待最新状态。');
+      return;
+    }
     const note = patch.threshold === undefined ? '' : ` 影响 ${result.changed} 个账号。`;
     showNotice('设置已保存。' + note, 'info');
     toggleConfig(false);
@@ -706,7 +756,7 @@ async function toggleQueue() {
   $('#queue-toggle').disabled = true;
   try {
     await api('/api/queue', { paused: !view.data.paused });
-    await refreshState();
+    await refreshState(true);
   } catch (error) { showNotice(error.message); }
   finally { $('#queue-toggle').disabled = false; }
 }
@@ -773,7 +823,7 @@ async function reapplyAccount(pin, button) {
     else if (action === 'on') showNotice('账号已恢复调度。', 'info');
     else if (action === 'failed' || action === 'unknown') showNotice('重试未成功；请看账号状态里的错误信息。');
     else showNotice('没有需要变动的官方账号状态。', 'info');
-    await refreshState();
+    await refreshState(true);
   } catch (error) {
     showNotice(error.message);
   } finally { button.disabled = false; }
@@ -1082,7 +1132,7 @@ function renderAccounts() {
 
 async function cancelRun(id, button) {
   if (button) button.disabled = true;
-  try { await api('/api/runs/' + encodeURIComponent(id) + '/cancel', {}); await refreshState(); }
+  try { await api('/api/runs/' + encodeURIComponent(id) + '/cancel', {}); await refreshState(true); }
   catch (error) { showNotice(error.message); if (button) button.disabled = false; }
 }
 
@@ -1227,7 +1277,7 @@ async function startRun(accounts, button) {
   try {
     await api('/api/runs', { accounts, ...settings });
     setInline($('#run-feedback'), '');
-    await refreshState();
+    await refreshState(true);
     $('#board').scrollIntoView({ block: 'start' });
   } catch (error) {
     setInline($('#run-feedback'), error.message, 'error');
@@ -1258,9 +1308,14 @@ async function submitScore() {
   setInline($('#score-feedback'), '正在保存并应用…', '');
   try {
     const result = await api('/api/scores', body);
-    await refreshState();
+    await refreshState(true);
     if (view.selectedRunId !== body.runId) return;
-    const updated = await api('/api/runs/' + encodeURIComponent(body.runId));
+    let updated;
+    try { updated = await api('/api/runs/' + encodeURIComponent(body.runId)); }
+    catch {
+      setInline($('#score-feedback'), '评分已保存，详情暂时无法刷新。');
+      return;
+    }
     if (view.selectedRunId !== body.runId) return;
     view.selectedRun = updated;
     renderReviewMetaSection();
@@ -1292,7 +1347,7 @@ async function restoreOwned(button) {
   try {
     const result = await api('/api/restore-owned', {});
     setInline($('#restore-feedback'), '已恢复 ' + result.restored + ' 个，失败 ' + result.failed + ' 个。', result.failed ? 'error' : 'ok');
-    await refreshState();
+    await refreshState(true);
     showNotice('恢复操作完成。请检查账号状态里的 On 与备注。', result.failed ? 'error' : 'info');
   } catch (error) { setInline($('#restore-feedback'), error.message, 'error'); }
   finally { button.disabled = false; updateRestoreButton(); }
@@ -1340,11 +1395,26 @@ function currentAccountView(data) {
   return data;
 }
 
-async function loadState() {
-  $('#refresh').disabled = true;
+let pollTimer;
+let revision = 0;
+let lastSuccess = 0;
+function canReopen() {
+  return !pendingWrites && !view.dirty && !view.creating && !view.savingScore && !$('#review-panel').open;
+}
+
+async function loadState(version) {
   try {
-    const data = currentAccountView(await api('/api/state'));
+    const result = await readPageState();
+    if (version !== revision) return false;
+    if (result.ok !== true || !Array.isArray(result.accounts) || !Array.isArray(result.runs)
+      || !Array.isArray(result.schedule?.targets) || !result.recovery
+      || !result.accounts.every(a => a?.pin && Array.isArray(a.models)) || !result.runs.every(r => r?.id)) {
+      throw new Error('插件服务返回的状态格式不正确');
+    }
+    if (result.stale && view.data) throw new Error(result.syncError);
+    const data = currentAccountView(result);
     view.data = data;
+    for (const section of document.querySelectorAll('main > section')) section.inert = false;
     if (view.selectedRunId && !data.runs.some((r) => r.id === view.selectedRunId)) $('#review-panel').close();
     // Route and token updates only change progress text. Keep focus, scroll and
     // expanded history in place while a model is producing its answer.
@@ -1356,24 +1426,60 @@ async function loadState() {
       updateRestoreButton();
       updateReviewAccess();
     } else updateRunProgress();
+    lastSuccess = data.stale ? data.snapshotAt : Date.now();
+    if (data.stale) throw new Error(data.syncError);
+    view.connectionFailures = 0;
+    nextWake = 0;
+    connectionStatus('');
     return true;
   } catch (error) {
-    showNotice('读取状态失败：' + error.message);
+    if (version !== revision) return false;
+    view.connectionFailures++;
+    if (error.expired) {
+      // A new host issues a new page credential. Avoid reload loops even in
+      // opaque frames where sessionStorage is unavailable.
+      if (canReopen() && (lastSuccess || !new URLSearchParams(location.search).has('pelican_reconnect'))) {
+        const target = serviceRoot();
+        target.searchParams.set('pelican_reconnect', '1');
+        if (target.href === location.href) location.reload();
+        else location.replace(target.href);
+      }
+      connectionStatus('插件服务已重启。请保留未提交的内容后重新打开页面。', true);
+    } else {
+      const previous = lastSuccess ? `显示 ${formatTime(lastSuccess)} 的状态。` : '尚未取得状态。';
+      connectionStatus(`${error.message}。${previous}正在自动重试，也可点击刷新。`);
+    }
     return false;
-  } finally { $('#refresh').disabled = false; }
+  }
 }
 
-async function refreshState() {
-  // Writes need a fresh snapshot even when a poll started before the write.
-  while (view.refreshing) await view.refreshing;
-  view.refreshing = loadState();
-  try { return await view.refreshing; }
-  finally { view.refreshing = null; }
+function refreshState(afterWrite = false) {
+  if (afterWrite) revision++;
+  if (view.refreshing) return view.refreshing;
+  clearTimeout(pollTimer);
+  $('#refresh').disabled = true;
+  view.refreshing = (async () => {
+    // Merge ordinary reads. If a write completed during a poll, discard its
+    // old response and obtain one new view for all waiting callers.
+    for (;;) {
+      const version = revision;
+      const ok = await loadState(version);
+      if (version === revision) return ok;
+    }
+  })().finally(() => {
+    view.refreshing = null;
+    $('#refresh').disabled = false;
+    const delay = Math.min(20000, 2000 * 2 ** Math.min(4, view.connectionFailures));
+    pollTimer = setTimeout(() => refreshState(), delay);
+  });
+  return view.refreshing;
 }
 
 function bind() {
   bindConfig();
-  $('#refresh').addEventListener('click', () => { showNotice(''); refreshState(); });
+  $('#refresh').addEventListener('click', () => refreshState());
+  $('#reopen').addEventListener('click', () => location.replace(serviceRoot().href));
+  window.addEventListener('online', () => refreshState());
   $('#start-btn').addEventListener('click', (event) => startRun([...view.selectedPins], event.currentTarget));
   $('#queue-toggle').addEventListener('click', toggleQueue);
   $('#account-search').addEventListener('input', filterCards);
@@ -1411,10 +1517,10 @@ async function init() {
     showNotice('此页面只能通过 Magpie 的鹈鹕测评插件打开。');
     return;
   }
+  for (const section of document.querySelectorAll('main > section')) section.inert = true;
   await refreshState();
-  setInterval(() => { if (!view.refreshing) refreshState(); }, 2000);
   setInterval(() => {
-    if (view.data?.runs.some((r) => r.status === 'queued' || r.status === 'running')) updateRunProgress();
+    if (!view.connectionFailures && view.data?.runs.some((r) => r.status === 'queued' || r.status === 'running')) updateRunProgress();
   }, 1000);
 }
 

@@ -31,7 +31,7 @@ test('packaged server hook uses MAGPIE_ADDR and applies scores at the threshold 
 
   const { default: plugin } = await import('../index.mjs?entry=' + Date.now());
   assert.equal(typeof plugin.server, 'function');
-  const port = await withTestPort((port) => plugin.server({}, { port }));
+  const port = await withTestPort((port) => Promise.all([plugin.server({}, { port }), plugin.server({}, { port })]));
   const runtime = globalThis[Symbol.for('magpie-pelican-eval.runtime')];
   assert.ok(runtime);
   assert.equal(runtime.dataDir, path.join(dir, 'magpie', 'pelican-eval'));

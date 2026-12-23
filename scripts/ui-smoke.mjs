@@ -922,14 +922,21 @@ try {
 
   // Simulate the magpie web page.service proxy under a path prefix. Every
   // asset and API call must stay relative to the service URL.
-  const prefix = '/magpie/_magpie/service/proxytoken';
+  const prefix = '/magpie/proxytoken/_magpie/service';
   const badProxyRequests = [];
+  let destination = h, sleeping, misses = 0, wakes = 0;
   const proxy = http.createServer((req, res) => {
     if (!req.url.startsWith(prefix + '/')) { badProxyRequests.push(req.url); res.writeHead(404); res.end('outside prefix'); return; }
     const upstreamPath = req.url.slice(prefix.length) || '/';
-    const headers = { ...req.headers, host: '127.0.0.1:' + h.svc.port };
+    if (sleeping) {
+      if (req.method !== 'GET' || !upstreamPath.startsWith('/?')) {
+        misses++; res.writeHead(502).end('host sleeping'); return;
+      }
+      wakes++; destination = sleeping; sleeping = null;
+    }
+    const headers = { ...req.headers, host: '127.0.0.1:' + destination.svc.port };
     if (headers.origin) headers.origin = 'null';
-    const up = http.request({ host: '127.0.0.1', port: h.svc.port, path: upstreamPath, method: req.method, headers }, (uro) => {
+    const up = http.request({ host: '127.0.0.1', port: destination.svc.port, path: upstreamPath, method: req.method, headers }, (uro) => {
       res.writeHead(uro.statusCode, uro.headers); uro.pipe(res);
     });
     up.on('error', (error) => { res.writeHead(502); res.end(String(error)); });
@@ -943,7 +950,50 @@ try {
     const buttonColor = await sub.evaluate(() => getComputedStyle(document.querySelector('#start-btn')).borderRadius);
     if (buttonColor !== '8px') throw new Error('relative CSS under prefix did not load: ' + buttonColor);
     if (badProxyRequests.length) throw new Error('requests escaped prefix: ' + badProxyRequests.join(', '));
+    await toggleSettings(sub);
+    await sub.fill('#run-count', '4');
+    let down = true;
+    await sub.route('**/api/state', route => down ? route.abort() : route.continue());
+    await sub.click('#refresh');
+    await sub.locator('#connection').filter({ hasText: '正在自动重试' }).waitFor({ timeout: 8000 });
+    assert.equal(await sub.locator('#account-list input').count(), 3);
+    down = false;
+    await sub.locator('#connection').waitFor({ state: 'hidden', timeout: 8000 });
+    assert.equal(await sub.inputValue('#run-count'), '4');
+    let submissions = 0;
+    await sub.route('**/api/config', async route => {
+      submissions++;
+      await route.fetch(); // Write reached the service but the reply was lost.
+      await route.abort();
+    });
+    await sub.click('#config-save');
+    await sub.locator('#config-feedback').filter({ hasText: '避免重复提交' }).waitFor({ timeout: 5000 });
+    assert.equal(submissions, 1);
+    assert.equal((await h.getState()).count, 4);
     await sub.close();
+
+    // A sleeping host returns a 502 without CORS to the opaque iframe. Only
+    // a GET of the proxy root starts the replacement service with a new token.
+    const framed = await browser.newPage();
+    framed.setDefaultTimeout(12000);
+    const url = `http://127.0.0.1:${proxy.address().port}${prefix}/?theme=dark`;
+    await framed.route('**/__sandbox_parent__', route => route.fulfill({
+      contentType: 'text/html', body: `<link rel="icon" href="data:,"><iframe sandbox="allow-scripts" src="${url}"></iframe>`,
+    }));
+    await framed.goto(url.split('?')[0] + '__sandbox_parent__');
+    const panel = framed.frameLocator('iframe');
+    await panel.locator('#account-list input').first().waitFor();
+    const replacement = await makeHarness(t, { accounts: sampleAccounts().slice(0, 1) });
+    sleeping = replacement;
+    await panel.locator('#refresh').click();
+    await panel.locator('#account-list input').first().waitFor();
+    await waitFor(async () => wakes === 1 && (await panel.locator('#account-list input').count()) === 1, { timeout: 12000 });
+    assert.ok(misses >= 2);
+    assert.equal(await panel.locator('html').getAttribute('data-theme'), 'dark');
+    assert.equal(await panel.locator('#connection').isVisible(), false);
+    assert.equal(replacement.fake.chatCalls.length, 0);
+    assert.deepEqual(badProxyRequests, []);
+    await framed.close();
   } finally { await new Promise((resolve) => proxy.close(resolve)); }
 
   // Keep both lanes populated with a single batch from the fake gateway.

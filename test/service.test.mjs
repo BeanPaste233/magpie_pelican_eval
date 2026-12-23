@@ -624,6 +624,103 @@ test('periodic tests are opt-in, save a snapshot, wait until due and apply norma
   assert.equal(state.schedule.lastCycleId, 2);
 });
 
+test('state reads stay available while a slow serial gateway operation is in flight', async (t) => {
+  let blocked = false;
+  let accountCalls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const fetchImpl = async (url, init) => {
+    if (blocked && String(url).includes('/v1/magpie/accounts')) {
+      accountCalls++;
+      await gate;
+    }
+    return fetch(url, init);
+  };
+  const h = await makeHarness(t, { fetchImpl });
+  await h.getState();
+  blocked = true;
+  const config = h.call('/api/config', { threshold: 61 });
+  try {
+    await waitFor(() => accountCalls >= 1);
+    const started = Date.now();
+    const reads = await Promise.all([h.request('/api/state'), h.request('/api/state'), h.request('/api/state')]);
+    assert.ok(Date.now() - started < 2500);
+    assert.ok(reads.every((result) => result.status === 200 && result.body?.ok && result.body.stale));
+    assert.equal(reads[0].body.accounts.length, 3);
+  } finally { release(); await config; }
+  assert.equal((await h.getState()).threshold, 61);
+});
+
+test('a timed out roster returns 503 when cold, shows only a labelled snapshot when warm and recovers', async (t) => {
+  let stalled = true;
+  const h = await makeHarness(t, { stateTimeoutMs: 180, fetchImpl(url, init) {
+    if (!stalled || !url.includes('/magpie/accounts')) return fetch(url, init);
+    return new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    });
+  } });
+  const cold = await h.request('/api/state');
+  assert.equal(cold.status, 503);
+  assert.ok(cold.body.error);
+  stalled = false;
+  const initial = await waitFor(() => h.getState());
+  stalled = true;
+  h.fake.setOn('codex/acct-a', false);
+  const cached = await h.getState();
+  assert.equal(cached.stale, true);
+  assert.ok(cached.snapshotAt);
+  assert.deepEqual(cached.accounts, initial.accounts);
+  assert.equal((await h.request('/api/state', undefined, { token: false })).status, 403);
+  stalled = false;
+  const live = await h.getState();
+  assert.ok(!live.stale);
+  assert.equal(acct(live, 'codex/acct-a').on, false);
+});
+
+test('disconnected readers share one refresh and cannot undo a later routing decision', async (t) => {
+  let calls = 0, hold = false, adminSignal;
+  const gate = Promise.withResolvers();
+  const h = await makeHarness(t, { fetchImpl: async (url, init) => {
+    if (url.includes('/magpie/accounts') && hold) { calls++; await gate.promise; }
+    if (url.endsWith('/admin/login/off')) adminSignal = init.signal;
+    return fetch(url, init);
+  } });
+  await allowFastTimer(h);
+  const { runs: [run] } = await startRunAndWait(h, { accounts: ['codex/acct-a'], modelId: 'codex/gpt-5.5' });
+  hold = true;
+  const controller = new AbortController();
+  const first = fetch(h.base + '/api/state', { headers: { 'x-pelican-token': h.token }, signal: controller.signal }).catch(() => null);
+  try {
+    await waitFor(() => calls === 1);
+    const reads = Promise.all(Array.from({ length: 6 }, () => h.getState()));
+    controller.abort();
+    assert.equal(await first, null);
+    const views = await reads;
+    assert.ok(views.every(v => v.stale && v.accounts.length === 3));
+    assert.equal(calls, 1);
+  } finally { hold = false; gate.resolve(); }
+  await h.call('/api/scores', { runId: run.id, score: 0 });
+  assert.ok(adminSignal instanceof AbortSignal);
+  const record = acct(await h.getState(), 'codex/acct-a');
+  assert.equal(record.gate.ownedOff, true);
+  assert.equal(record.gate.reopened, false);
+  assert.equal(h.fake.chatCalls.length, 1);
+});
+
+test('a cold account-gateway failure returns JSON and leaves the service usable', async (t) => {
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('/v1/magpie/accounts')) throw new Error('simulated gateway disconnect');
+    return fetch(url, init);
+  };
+  const h = await makeHarness(t, { fetchImpl });
+  const failed = await h.request('/api/state');
+  assert.equal(failed.status, 502);
+  assert.match(failed.body.error, /simulated gateway disconnect/);
+  const stillAlive = await h.request('/api/state');
+  assert.equal(stillAlive.status, 502);
+  assert.match(stillAlive.body.error, /simulated gateway disconnect/);
+});
+
 test('periodic cycles skip while the previous cycle is active, and stopping cancels only scheduled work', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 4, 0, 0);
   const h = await makeHarness(t, { now: () => clock });

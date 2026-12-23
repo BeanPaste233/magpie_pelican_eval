@@ -44,6 +44,7 @@ h2 .icon { color: var(--accent); width: 18px; height: 18px; }
 .facts .warn { color: var(--amber); }
 .notice { border-radius: 10px; padding: 10px 14px; background: var(--red-soft); color: var(--red); white-space: pre-wrap; }
 .notice.info { color: var(--green); background: var(--green-soft); }
+.connection { background: var(--amber-soft); color: var(--amber); white-space: normal; }
 
 /* Controls */
 button, input, select, textarea { font: inherit; color: inherit; min-width: 0; margin: 0; accent-color: var(--accent); }
