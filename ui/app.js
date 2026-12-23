@@ -234,12 +234,11 @@ function renderSchedule() {
   $('#schedule-next').textContent = schedule.enabled && schedule.nextRunAt ? `下次预计 ${formatTime(schedule.nextRunAt)}` : '';
   const summary = $('#schedule-summary');
   if (!schedule.targets.length || !schedule.modelId) {
-    summary.textContent = '尚未保存周期配置。选择周期目标，启用后按保存的模型和次数运行。';
+    summary.textContent = schedule.enabled ? '当前没有可用周期目标。可在设置中选择账号。'
+      : '尚未保存周期配置。选择周期目标，启用后按保存的模型和次数运行。';
   } else {
-    const names = schedule.targets.map((pin) => {
-      const account = view.data.accounts.find((a) => a.pin === pin);
-      return account ? (account.label || account.pin) : pin + '（当前不可用）';
-    });
+    const targets = new Set(schedule.targets);
+    const names = view.data.accounts.filter(a => targets.has(a.pin)).map(a => a.label || a.pin);
     let modelName = schedule.modelId;
     for (const account of view.data.accounts) {
       const found = account.models.find((m) => m.id === schedule.modelId);
@@ -310,22 +309,21 @@ function updateTargetCount() {
 
 function renderTargets(pins) {
   const list = $('#schedule-targets');
-  const accounts = new Map(view.data.accounts.map((a) => [a.pin, a]));
   const settings = selectedModel(pickers[1]);
-  for (const pin of pins) if (!accounts.has(pin)) accounts.set(pin, null);
   list.replaceChildren();
-  for (const [pin, account] of accounts) {
+  for (const account of view.data.accounts) {
+    const { pin } = account;
     const label = node('label', 'check-line');
     const cb = node('input');
     cb.type = 'checkbox';
     cb.value = pin;
     cb.checked = pins.includes(pin);
-    const reason = account ? mismatch(account, settings) : '当前不可用';
+    const reason = mismatch(account, settings);
     cb.disabled = Boolean(reason) && !cb.checked;
     label.append(cb, node('span', '', (account?.label || pin) + (reason ? `（${reason}）` : '')));
     list.append(label);
   }
-  if (!accounts.size) list.append(node('span', 'help', '暂无可用账号'));
+  if (!view.data.accounts.length) list.append(node('span', 'help', '暂无可用账号'));
   updateTargetCount();
 }
 
@@ -375,7 +373,17 @@ function setDirty(dirty) {
 }
 
 function syncConfig(force = false) {
-  if (view.dirty && !force) return;
+  if (view.dirty && !force) {
+    // Reconcile removals even while editing, without resetting other fields
+    // or turning roster changes into a schedule edit on the next save.
+    const pins = new Set(view.data.accounts.map(a => a.pin));
+    const inputs = [...document.querySelectorAll('#schedule-targets input')];
+    if (inputs.some(input => !pins.has(input.value))) {
+      view.baseline.schedule.targets = view.baseline.schedule.targets.filter(pin => pins.has(pin));
+      renderTargets(targetPins());
+    }
+    return;
+  }
   const data = view.data;
   const { schedule, recovery } = data;
   const models = collectModels();
@@ -535,7 +543,7 @@ function bindConfig() {
 const states = {
   all: ['全部', 'neutral'], running: ['测试中', 'active'], pending: ['待测', 'neutral'],
   passed: ['已通过', 'ok'], degraded: ['降智', 'bad'], suspended: ['长期停调', 'bad'],
-  limited: ['限额', 'warn'], off: ['已关闭', 'neutral'], unavailable: ['已移除', 'neutral'],
+  limited: ['限额', 'warn'], off: ['已关闭', 'neutral'],
 };
 const busy = (r) => r.status === 'queued' || r.status === 'running';
 const scored = (r) => r.status === 'done' && Number.isFinite(r.reviewScore);
@@ -551,7 +559,6 @@ function makeButton(text, cls, click) {
 
 function rowState(a, running, queued, records) {
   if (running || a.testingOff) return 'running';
-  if (a.unavailable) return 'unavailable';
   if (a.suspendedUntil) return 'suspended';
   if (a.rateLimited) return 'limited';
   if (a.state === 'degraded') return 'degraded';
@@ -565,12 +572,7 @@ function rowState(a, running, queued, records) {
 function groupAccounts() {
   const { accounts, runs } = view.data;
   const groups = new Map(accounts.map((account) => [account.pin, { account, records: [] }]));
-  for (const run of runs) {
-    const pin = run.accountPin;
-    // Keep older results accessible even if Magpie no longer lists the account.
-    if (!groups.has(pin)) groups.set(pin, { account: { pin, label: run.accountLabel, unavailable: true, models: [] }, records: [] });
-    groups.get(pin).records.push(run);
-  }
+  for (const run of runs) groups.get(run.accountPin)?.records.push(run);
   const settings = manualSettings();
   const rows = [];
   for (const { account, records } of groups.values()) {
@@ -579,7 +581,7 @@ function groupAccounts() {
     const running = records.find((r) => r.status === 'running');
     const queued = records.filter((r) => r.status === 'queued');
     const state = rowState(account, running, queued.length, records);
-    const reason = account.unavailable ? '账号已移除' : account.suspendedUntil ? '长期停调，等待到期复测通过' : mismatch(account, settings);
+    const reason = account.suspendedUntil ? '长期停调，等待到期复测通过' : mismatch(account, settings);
     rows.push({ account, pin, records, running, queued, state, reason, code: view.codes.get(pin) });
   }
   const allowed = new Set(rows.filter((row) => !row.reason).map((row) => row.pin));
@@ -610,7 +612,7 @@ function locateButton(row, label, cls) {
 function renderBoard() {
   const { runs, batchId, concurrency, paused, queueReason, rolling, adminConfigured, capacityProtection, reservePercent } = view.data;
   const batch = batchId ? runs.filter((r) => r.batchId === batchId) : [];
-  const total = batch[0]?.batchSize || batch.length;
+  const total = view.data.batchSize;
   const complete = total - batch.filter(busy).length;
   const percent = total ? Math.round(100 * complete / total) : 0;
   $('#batch-label').textContent = total ? `本轮已结束 ${complete} / ${total}` : '本轮尚未开始';
@@ -726,7 +728,6 @@ function filterCards() {
 }
 
 function gateInfo(account) {
-  if (account.unavailable) return { text: '账号已移除，仅保留历史记录' };
   if (account.testingOff) return { text: '测试期间临时停调' };
   const g = account.gate || {};
   if (!view.data.adminConfigured && !g.ownedOff) return { text: account.on ? '仅评分 · 开关已开启' : '仅评分 · 开关已关闭' };
@@ -794,6 +795,8 @@ function progressText(run) {
   if (thinking > 0) return `模型思考中 · 已接收 ${thinking} 字符思考 · 已用时 ${elapsed}`;
   if (route?.done) return route.failure ? `Magpie 本次尝试失败，正在返回错误 · 已用时 ${elapsed}` : 'Magpie 本次响应已结束，等待插件接收';
   if (route?.failure) return `Magpie 本次尝试失败，正在返回错误 · 已用时 ${elapsed}`;
+  if (p.waitPhase === 'slot') return `Magpie 正在等待并发名额 · 已用时 ${elapsed}`;
+  if (p.waitPhase === 'rpm') return `Magpie 正在等待每分钟请求额度 · 已用时 ${elapsed}`;
   if (route) return `已路由至 ${route.model || run.model}${route.effort ? ' · ' + route.effort : ''} · 等待模型首字 · 已用时 ${elapsed}`;
   if (p.headersAt) return `Magpie 已开始响应 · 等待模型输出 · 已用时 ${elapsed}`;
   if (p.events > 0) return `Magpie 已建立流式响应 · 等待模型输出 · 已用时 ${elapsed}`;
@@ -810,7 +813,8 @@ function updateRunProgress() {
     if (!run) continue;
     if (el.classList.contains('run-stage')) {
       const p = run.progress;
-      const phase = p?.route?.done ? '收尾中' : p?.contentChars ? '输出中' : p?.reasoningChars ? '思考中' : '请求中';
+      const phase = p?.route?.done ? '收尾中' : p?.contentChars ? '输出中' : p?.reasoningChars ? '思考中'
+        : p?.waitPhase === 'slot' ? '等待并发名额' : p?.waitPhase === 'rpm' ? '等待每分钟额度' : '请求中';
       el.textContent = `${phase} · ${formatElapsed(Date.now() - (run.startedAt || run.createdAt))}`;
       el.title = progressText(run);
     } else {
@@ -1107,9 +1111,7 @@ function renderReview() {
   $('#review-raw').textContent = run.failureKind === 'rate_limit' ? '（账号触发限额，没有返回回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
 
   const form = $('#score-form');
-  const present = view.data.accounts.some((a) => a.pin === run.accountPin);
-  form.hidden = run.status !== 'done' || !present;
-  if (!present) setInline($('#review-status'), '账号已从 Magpie 移除，仅可查阅历史。');
+  form.hidden = run.status !== 'done';
   $('#score-feedback').textContent = '';
   if (run.status === 'done') {
     const initial = run.reviewScore !== null && run.reviewScore !== undefined ? run.reviewScore : (view.data ? view.data.threshold : 60);
@@ -1124,6 +1126,7 @@ function renderReview() {
 async function loadRun(id) {
   try {
     const run = await api('/api/runs/' + encodeURIComponent(id));
+    if (!view.data.runs.some(r => r.id === id)) return;
     view.selectedRunId = id;
     view.selectedRun = run;
     const panel = $('#review-panel');
@@ -1251,10 +1254,44 @@ function updateRestoreButton() {
   if (!owned) resetArmed(btn);
 }
 
+// The gateway roster is authoritative for display. History and saved targets
+// stay on disk so a temporarily missing account can return with the same pin.
+function currentAccountView(data) {
+  const pins = new Set(data.accounts.map(a => a.pin));
+  const { schedule, recovery, batchId } = data;
+  const absent = new Set(schedule.targets.filter(pin => !pins.has(pin)));
+  const participants = new Set();
+  data.runs = data.runs.filter(run => {
+    if (batchId && run.batchId === batchId) participants.add(run.accountPin);
+    if (pins.has(run.accountPin)) return true;
+    absent.add(run.accountPin);
+    if (run.accountLabel) absent.add(run.accountLabel);
+    return false;
+  });
+  // Each batch uses one repeat count. Keep the original total for accounts
+  // with more repeats than the retained history window.
+  const batch = data.runs.filter(r => batchId && r.batchId === batchId);
+  const visible = new Set(batch.map(r => r.accountPin));
+  const repeats = batch[0]?.batchSize / participants.size;
+  data.batchSize = Number.isInteger(repeats) ? Math.max(batch.length, repeats * visible.size) : batch.length;
+  if (!batch.length) data.batchId = null;
+  if (!data.runs.some(r => r.status === 'queued')) data.queueReason = null;
+  schedule.targets = schedule.targets.filter(pin => pins.has(pin));
+  recovery.pendingCount = data.accounts.filter(a => a.recoveryPending).length;
+  recovery.inFlightCount = data.accounts.filter(a => a.recoveryInFlight).length;
+  // Old saved cycle diagnostics may still name a removed account.
+  for (const info of [schedule, recovery]) {
+    if (!info.lastError) continue;
+    info.lastError = info.lastError.split('；').filter(message => ![...absent].some(name =>
+      message.startsWith(name + ' ') || message.startsWith(name + '：'))).join('；');
+  }
+  return data;
+}
+
 async function loadState() {
   $('#refresh').disabled = true;
   try {
-    const data = await api('/api/state');
+    const data = currentAccountView(await api('/api/state'));
     view.data = data;
     if (view.selectedRunId && !data.runs.some((r) => r.id === view.selectedRunId)) $('#review-panel').close();
     // Route and token updates only change progress text. Keep focus, scroll and

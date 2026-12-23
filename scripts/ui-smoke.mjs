@@ -192,6 +192,44 @@ try {
   assert.equal(await page.locator('.account-item').count(), 3);
   if (errors.length) throw new Error('browser console errors: ' + errors.join(' | '));
 
+  // Older results and saved targets must not resurrect a removed account.
+  const roster = await makeHarness(t);
+  const bothPins = ['codex/acct-a', 'codex/acct-b'];
+  const request = { modelId: 'codex/gpt-5.5', count: 1, effort: 'high' };
+  await roster.call('/api/config', { minSeconds: 0, rolling: false, schedule: { ...request, enabled: true, intervalMinutes: 720, targets: bothPins } });
+  const previousRuns = await roster.call('/api/runs', { ...request, accounts: bothPins });
+  for (const id of previousRuns.runIds) await roster.waitRun(id);
+  roster.fake.setOn('chatgpt-api/acct-c', false);
+  const rosterPage = await browser.newPage();
+  rosterPage.setDefaultTimeout(8000);
+  await rosterPage.goto(roster.base);
+  await firstCard(rosterPage).waitFor();
+  await toggleSettings(rosterPage);
+  await rosterPage.fill('#concurrency-input', '4');
+  await review(rosterPage);
+  await rosterPage.locator('#review-panel').waitFor();
+  const removed = roster.fake.accounts.splice(0, 1)[0];
+  assert.equal(removed.pin, bothPins[0]);
+  await rosterPage.locator('#review-panel').waitFor({ state: 'hidden' });
+  assert.equal(await rosterPage.locator('.account-item').count(), 2);
+  assert.equal(await rosterPage.locator('#account-count').textContent(), '2');
+  assert.equal(await rosterPage.locator('#account-A01').count(), 0);
+  assert.equal(await rosterPage.locator('#account-A03').count(), 1); // manually Off still exists
+  assert.equal(await rosterPage.locator('#schedule-targets input:checked').count(), 1);
+  assert.equal(await rosterPage.locator('#schedule-targets input[value="codex/acct-a"]').count(), 0);
+  assert.doesNotMatch(await rosterPage.locator('main').innerText(), /已移除|Codex A|codex\/acct-a|a@example[.]com/);
+  assert.match(await rosterPage.locator('#batch-label').textContent(), /1 \/ 1/);
+  assert.equal(await rosterPage.inputValue('#concurrency-input'), '4');
+  await saveSettings(rosterPage);
+  assert.deepEqual((await roster.getState()).schedule.targets, bothPins);
+  await rosterPage.fill('#account-search', 'a@example.com');
+  assert.equal(await rosterPage.locator('.account-item:visible').count(), 0);
+  await rosterPage.fill('#account-search', '');
+  roster.fake.accounts.unshift(removed);
+  await rosterPage.click('#refresh');
+  await firstCard(rosterPage).locator('.history-toggle').filter({ hasText: '历史记录 1 条' }).waitFor();
+  await rosterPage.close();
+
   // A fresh installation has no key, no test history and may have no accounts.
   const empty = await makeHarness(t, { accounts: [], adminKey: '' });
   const first = await browser.newPage({ viewport: { width: 320, height: 720 } });
@@ -335,6 +373,13 @@ try {
   const routedText = await slowPage.locator('.run-progress').textContent();
   if (!routedText.includes('等待模型首字') || !routedText.includes('已用时')) throw new Error('missing routed progress: ' + routedText);
   if (await slowPage.locator('.run-progress').textContent().then((x) => x.includes('private@example.com'))) throw new Error('leaked route identity');
+  slow.fake.state.active = [{ session: slow.fake.chatCalls[0].headers['x-magpie-session'], phase: 'slot' }];
+  await slowPage.click('#refresh');
+  await slowPage.locator('.run-stage').filter({ hasText: '等待并发名额' }).waitFor();
+  assert.match(await slowPage.locator('.run-progress').textContent(), /Magpie 正在等待并发名额/);
+  slow.fake.state.active[0].phase = 'upstream';
+  await slowPage.click('#refresh');
+  await slowPage.locator('.run-progress').filter({ hasText: '等待模型首字' }).waitFor();
   releaseThinking();
   await slowPage.waitForFunction(() => document.querySelector('.run-progress')?.textContent.includes('模型思考中'));
   await slowPage.screenshot({ path: '.test-tmp/ui-progress.png' });

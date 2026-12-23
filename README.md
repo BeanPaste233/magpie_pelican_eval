@@ -65,7 +65,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.8.1.tgz
+PKG=magpie-pelican-eval-0.8.2.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -122,11 +122,13 @@ magpie gateway-key admin KEY_ID local
 
 ## 工作方式与数据边界
 
+- 页面只展示当前 Magpie 账号清单中的账号。移除后，卡片、搜索、周期目标及队列统计同步隐藏，打开的复评窗口自动关闭。账号本地历史不会因此删除，同一标识重新加入时可再次查看。仅关闭调度的账号仍会显示。
+- 发出测试后，若 Magpie 通过 `GET /v1/magpie/concurrency` 报告当前测试会话在等待并发名额（`slot`）或每分钟额度（`rpm`），看板和卡片会显示相应阶段。只有本次测试的匹配阶段用于显示，旧版网关缺少该信息时仍显示路由或模型进度。插件不会为测试修改 Magpie 账号的并发上限。
 - 固定题面为 `pelican-original-v1`，每次保存题面 SHA-256。请求发送到本机网关 `POST /v1/chat/completions`，通过 `X-Magpie-Account` 固定账号并使用独立会话。
 - 评分保存与 Magpie 调度开关尝试分别返回结果。低于阈值时请求 `login/off`，仅在插件曾经关闭该账号时用 `login/on` 恢复；操作后重读账号状态确认开关是否生效。评分或开关失败会显示各自原因，可重试。
-- 时间门限按从开始执行到完整返回的耗时（不含排队）判断，只评价状态为已完成的回答。自动判定写入普通评分字段，记录来源为 `timing`；人工重新评分后来源改为 `manual`，不会自动再覆盖。自动 0 分的降智状态不参与评分阈值重算；自动 60 分按阈值规则换算。
+- 时间门限按从开始执行到完整返回的耗时（不含插件内部排队，包含发出请求后在 Magpie 内的等待）判断，只评价状态为已完成的回答。自动判定写入普通评分字段，记录来源为 `timing`；人工重新评分后来源改为 `manual`，不会自动再覆盖。自动 0 分的降智状态不参与评分阈值重算；自动 60 分按阈值规则换算。
 - 自动恢复复测创建来源为 `recovery` 的任务，每个到期的限额账号仅创建 1 条。复测未出站前若账号已被手动测试恢复，该自动任务会取消；排队中的自动复测也可手动取消。测试结果会标注「自动复测」并照常按耗时门限评分，记录来源保存在任务中。
-- 周期测试创建来源为「周期」的任务，完成后执行与手动测试相同的自动计时评分和人工复评。到达周期时若某些目标账号已被移除、不再支持保存的模型/等级或仍标记为限额，会跳过它们并将原因显示在周期面板；全部不可用则本周期不创建任务并等待下一周期。已进入队列的周期任务在开始出站前还会复核一次限额标记，被跳过的任务标记为「限额」并取消，不调用 Magpie。若上一周期还有排队或运行中的任务，本周期跳过，避免积压重复消耗额度。
+- 周期测试创建来源为「周期」的任务，完成后执行与手动测试相同的自动计时评分和人工复评。到达周期时若某些目标账号已被移除、不再支持保存的模型/等级或仍标记为限额，会跳过它们。全部不可用则本周期不创建任务并等待下一周期。已进入队列的周期任务在开始出站前还会复核一次限额标记，被跳过的任务标记为「限额」并取消，不调用 Magpie。若上一周期还有排队或运行中的任务，本周期跳过，避免积压重复消耗额度。
 - 周期状态与 `nextRunAt` 存在 `state.json`。插件或 Magpie 重启后会恢复；停机期间错过的多个周期只补触发一次，不连续补跑。停止周期测试会取消尚未完成的周期任务，不影响手动任务或已完成结果。
 - 每个账号保留最近 8 条记录、评分引用的记录和未完成的任务。单条回答最多 256 KiB。模型 HTML 在隔离的 `sandbox="allow-scripts"` 框架中预览，并通过 CSP 限制联网。
 - 本地服务仅监听 `127.0.0.1`，验证 Host、Origin 和随机页面凭证。插件不读取 Magpie 的登录凭据文件。
@@ -153,7 +155,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.8.1.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.8.2.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)

@@ -379,6 +379,19 @@ test('live routing and reasoning progress appear before the first visible token'
   // The session is ours and matches the request header; no unrelated route query is sent.
   assert.ok(routeSessions.length > 0 && routeSessions.every((session) => session.startsWith('pelican-eval/')));
   assert.equal(h.fake.chatCalls[0].headers['x-magpie-session'], routeSessions[0]);
+  // A slot wait is reported only for the exact test session, not for other calls.
+  const ourSession = h.fake.chatCalls[0].headers['x-magpie-session'];
+  h.fake.state.active = [{ session: 'someone-else', phase: 'slot' }];
+  const stage = async () => (await h.getState()).runs.find(r => r.id === id).progress;
+  assert.equal((await stage()).waitPhase, undefined);
+  h.fake.state.active.push({ session: ourSession, phase: 'slot', agent: 'hidden-client' });
+  const waiting = await stage();
+  assert.equal(waiting.waitPhase, 'slot');
+  assert.doesNotMatch(JSON.stringify(waiting), /someone-else|hidden-client|pelican-eval\//);
+  h.fake.state.active[1].phase = 'rpm';
+  assert.equal((await stage()).waitPhase, 'rpm');
+  h.fake.state.active[1].phase = 'upstream';
+  assert.equal((await stage()).waitPhase, undefined);
   releaseReasoning();
   state = await waitFor(async () => {
     const snapshot = await h.getState();
