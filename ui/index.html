@@ -65,9 +65,11 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <div class="heading">
           <label class="check-line"><input type="checkbox" id="rolling">启用滚动轮测</label>
           <label class="check-line"><input type="checkbox" id="idle-first">优先空闲账号</label>
+          <label class="check-line"><input type="checkbox" id="capacity-protection" aria-controls="reserve-percent" aria-describedby="capacity-help">启用容量保护</label>
         </div>
         <label class="field"><span>每个模型保留正常调度的比例（%）</span><input id="reserve-percent" type="number" min="0" max="100" step="1" inputmode="numeric" required></label>
-        <p class="help">有密钥时，测试账号会临时停调，不强制迁移已有会话。保留数向上取整，非零比例至少保留 1 个，多账号池至少留 1 个测试位。仅 1 个账号时设为 0 才能临时停调。</p>
+        <p class="help">滚动轮测时，有管理密钥才会临时停调测试账号，不强制迁移会话。</p>
+        <p class="help" id="capacity-help"></p>
       </section>
       <section class="setting">
         <div class="section-head"><h3>降智冷却与长期停调</h3><label class="check-line"><input type="checkbox" id="cooldown-enabled">短间隔复测</label></div>

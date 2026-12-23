@@ -175,7 +175,7 @@ test('config validates the entire save before applying fields, credentials or sc
   const before = await h.getState();
   assert.deepEqual(before.schedule.targets, [B]);
   for (const invalid of [
-    { reservePercent: 101 }, { streakLimit: 0 }, { suspensionDays: 366 }, { secondRetryMinutes: 1.5 },
+    { capacityProtection: 'false' }, { reservePercent: 101 }, { streakLimit: 0 }, { suspensionDays: 366 }, { secondRetryMinutes: 1.5 },
     { schedule: { ...schedule, targets: [B], effort: 'medium' } }, // B does not support medium.
   ]) {
     const result = await h.request('/api/config', {
@@ -191,6 +191,45 @@ test('config validates the entire save before applying fields, credentials or sc
   assert.equal((await startRunAndWait(h, manual)).runs[0].reviewScore, 60);
   assert.equal(h.fake.adminAttempts.length, 0);
   assert.deepEqual((await h.getState()).schedule, before.schedule);
+});
+
+test('capacity protection alone can unblock a queued run and be re-enabled with the saved percentage', async (t) => {
+  const h = await setup(t);
+  const single = { ...manual, modelId: 'codex/gpt-6.1-sol' }; // only A supports this model
+  await h.call('/api/config', { minSeconds: 0, reservePercent: 65 });
+  const { runIds: [id] } = await h.call('/api/runs', single);
+  const blocked = await h.getState();
+  assert.equal(blocked.capacityProtection, true);
+  assert.match(blocked.queueReason, /保留量/);
+  assert.equal(blocked.runs[0].status, 'queued');
+  assert.equal(h.fake.chatCalls.length, 0);
+
+  const started = holdNextChat(h);
+  await h.call('/api/config', { capacityProtection: false });
+  const release = await started();
+  try {
+    const active = await h.getState();
+    assert.equal(active.queueReason, null);
+    assert.equal(active.rolling, true);
+    assert.equal(active.idleFirst, true);
+    assert.equal(active.runs[0].id, id);
+    assert.equal(active.runs[0].status, 'running');
+    assert.equal(account(active).testingOff, true);
+    await h.call('/api/config', { concurrency: 2 });
+    const persisted = await new Store(h.dataDir).init();
+    assert.equal(persisted.settings.capacityProtection, false);
+    assert.equal(persisted.settings.reservePercent, 65);
+    await h.call('/api/config', { capacityProtection: true });
+  } finally { release(); }
+  assert.equal((await h.waitRun(id)).reviewScore, 60);
+  assert.equal(h.fake.account(A).on, true);
+  const { runIds: [next] } = await h.call('/api/runs', single);
+  const again = await h.getState();
+  assert.equal(again.capacityProtection, true);
+  assert.equal(again.reservePercent, 65);
+  assert.match(again.queueReason, /保留量/);
+  assert.equal(again.runs.find(r => r.id === next).status, 'queued');
+  assert.equal(h.fake.chatCalls.length, 1);
 });
 
 test('rolling tests reserve one of two accounts, restore the active one on pause and refill on resume', async (t) => {

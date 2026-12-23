@@ -262,7 +262,9 @@ const numberFields = {
   firstRetryMinutes: '#first-retry', secondRetryMinutes: '#second-retry',
   streakLimit: '#streak-limit', suspensionDays: '#suspension-days',
 };
-const switches = { rolling: '#rolling', idleFirst: '#idle-first', cooldownEnabled: '#cooldown-enabled' };
+const switches = {
+  rolling: '#rolling', idleFirst: '#idle-first', capacityProtection: '#capacity-protection', cooldownEnabled: '#cooldown-enabled',
+};
 const unitFactors = { minutes: 1, hours: 60, days: 1440 };
 
 function manualSettings() {
@@ -327,10 +329,20 @@ function renderTargets(pins) {
   updateTargetCount();
 }
 
+function syncCapacityControls() {
+  const enabled = $('#capacity-protection').checked;
+  const percent = $('#reserve-percent');
+  percent.disabled = !enabled;
+  $('#capacity-help').textContent = enabled && percent.valueAsNumber !== 0
+    ? '保留数向上取整，至少保留 1 个账号。多账号池至少留 1 个测试位。'
+    : '不预留调度账号。排队任务可继续补位，测试期间可能暂时没有账号接单。';
+}
+
 function readConfig() {
   const config = selectedModel(pickers[0]);
   for (const [key, id] of Object.entries(numberFields)) config[key] = $(id).valueAsNumber;
   for (const [key, id] of Object.entries(switches)) config[key] = $(id).checked;
+  if (!config.capacityProtection) config.reservePercent = view.data.reservePercent;
   config.recovery = { enabled: $('#recovery-enabled').checked, ...selectedModel(pickers[2]) };
   config.schedule = {
     enabled: $('#schedule-enabled').checked, ...selectedModel(pickers[1]), count: $('#schedule-count').valueAsNumber,
@@ -380,6 +392,7 @@ function syncConfig(force = false) {
   $('#admin-clear').disabled = !data.adminConfigured;
   for (const [key, id] of Object.entries(numberFields)) $(id).value = data[key];
   for (const [key, id] of Object.entries(switches)) $(id).checked = data[key];
+  syncCapacityControls();
   $('#threshold-range').value = data.threshold;
   $('#recovery-enabled').checked = recovery.enabled;
   $('#schedule-count').value = schedule.count || 1;
@@ -406,7 +419,7 @@ function renderConfig() {
   const parts = [
     `${m.modelId || '暂无模型'} · ${m.effort || '默认'} × ${m.count}`, `并发 ${d.concurrency}`,
     `阈值 ${d.threshold} 分 · ${d.minSeconds}–${d.maxSeconds} 秒`,
-    d.rolling ? `滚动 · 保留 ${d.reservePercent}%` : '滚动已关',
+    !d.rolling ? '滚动已关' : d.capacityProtection ? `滚动 · 保留 ${d.reservePercent}%` : '滚动 · 容量保护已关',
     d.cooldownEnabled ? `冷却 ${formatInterval(d.firstRetryMinutes)} / ${formatInterval(d.secondRetryMinutes)}` : '短冷却已关',
     `连续 ${d.streakLimit} 次停调 ${d.suspensionDays} 天`,
     d.recovery.enabled ? '限额恢复复测' : '限额复测已关',
@@ -432,7 +445,7 @@ async function saveConfig() {
     input?.focus();
   }
   for (const input of document.querySelectorAll('#config-fields input[type=number]')) {
-    if (input.validity.valid) continue;
+    if (input.disabled || input.validity.valid) continue;
     const label = input.labels[0]?.textContent.trim() || '数值';
     return invalid(`${label}须为 ${input.min}–${input.max} 的整数。`, input);
   }
@@ -479,6 +492,8 @@ function bindConfig() {
   $('#config-save').addEventListener('click', saveConfig);
   $('#config-reset').addEventListener('click', () => syncConfig(true));
   $('#config-fields').addEventListener('input', () => setDirty(true));
+  $('#capacity-protection').addEventListener('change', syncCapacityControls);
+  $('#reserve-percent').addEventListener('input', syncCapacityControls);
   $('#admin-clear').addEventListener('change', (event) => {
     $('#admin-key').disabled = event.target.checked;
     $('#admin-key').value = '';
@@ -593,7 +608,7 @@ function locateButton(row, label, cls) {
 }
 
 function renderBoard() {
-  const { runs, batchId, concurrency, paused, queueReason, rolling, adminConfigured } = view.data;
+  const { runs, batchId, concurrency, paused, queueReason, rolling, adminConfigured, capacityProtection, reservePercent } = view.data;
   const batch = batchId ? runs.filter((r) => r.batchId === batchId) : [];
   const total = batch[0]?.batchSize || batch.length;
   const complete = total - batch.filter(busy).length;
@@ -607,7 +622,9 @@ function renderBoard() {
   $('#queue-toggle').setAttribute('aria-pressed', String(paused));
   $('#queue-reason').textContent = queueReason || (paused ? '已暂停补位，正在执行的测试可继续完成。'
     : !adminConfigured ? '仅评分，测试时不切换账号开关。'
-    : rolling ? '优先保证正常调度容量，测试结束后按结果补位。' : '滚动轮测已关闭，测试时不临时停调。');
+    : !rolling ? '滚动轮测已关闭，测试时不临时停调。'
+    : capacityProtection && reservePercent ? '优先保证正常调度容量，测试结束后按结果补位。'
+    : '不预留调度容量，按并发上限补位。测试中的账号仍会临时停调。');
   const active = $('#running-list');
   const normal = $('#normal-list');
   active.replaceChildren();

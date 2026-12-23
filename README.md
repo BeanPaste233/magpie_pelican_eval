@@ -19,7 +19,8 @@
 
 启用滚动轮测并配置本机管理密钥后，只有实际取得测试位的账号会暂时停止普通调度。通过且符合评分阈值的账号恢复调度，降智账号保持停调。测试取消或网络失败时，插件尝试撤销临时停调。用户原本关闭的账号不会被自动打开。没有密钥时仍可测试和记录结果，无法控制 Magpie 开关。
 
-- 按所测模型预留调度容量，默认 80%，向上取整。多账号池最多保留总数减一，非零比例至少保留一个账号。仅有一个账号时，可将比例设为 0 或关闭滚动轮测后再测。可用容量不足时暂停取号，不会主动打断已开始的测试。
+- 「设置 → 滚动轮测与容量保护 → 启用容量保护」默认勾选。按所测模型预留调度容量，默认 80%，向上取整。多账号池最多保留总数减一，非零比例至少保留一个账号。可用容量不足时，测试会停在队列中。
+- 取消勾选「启用容量保护」并点「保存设置」，仅因保留量受阻的任务会自动继续，无需重新创建。滚动隔离、空闲优先和并发上限仍生效。测试期间可能暂时没有账号接单。重新开启沿用原保留比例，不中断正在运行的测试。
 - 限额恢复和冷却到期任务优先，其后优先测试降智、尚无成绩及最久未测的账号。同一账号在滚动轮测时串行。点击「暂停补位」会暂停所有新任务出站，点「继续补位」恢复。
 - 当 [Magpie 并发接口](https://github.com/yetone/magpie/blob/main/internal/gateway/concurrency.go#L663-L715) 提供可识别的账号计数时，开启空闲优先会暂缓正在处理请求或已有请求排队的账号。旧版缺少数据时按可用信息轮换。插件不终止在途回答，不删除会话，不保证定向迁移。后续普通请求由 Magpie 选路。
 
@@ -64,7 +65,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.8.0.tgz
+PKG=magpie-pelican-eval-0.8.1.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -152,7 +153,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.8.0.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.8.1.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)

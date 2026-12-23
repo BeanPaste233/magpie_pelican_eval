@@ -641,6 +641,35 @@ try {
   await queue.click('#queue-toggle');
   await queue.locator('#queue-toggle[aria-pressed=false]').waitFor();
   assert.equal((await rolling.getState()).paused, false);
+  // A single eligible account cannot leave the pool with protection on.
+  // The unified save must release that same job without another Start click.
+  rolling.fake.setChatHandler(null);
+  const posts = configPosts(queue);
+  const { runIds: [heldId] } = await rolling.call('/api/runs', {
+    accounts: ['codex/acct-a'], modelId: 'codex/gpt-6.1-sol', effort: 'high', count: 1,
+  });
+  await queue.click('#refresh');
+  await queue.locator('#queue-reason').filter({ hasText: '保留量' }).waitFor();
+  await toggleSettings(queue);
+  assert.ok(await queue.isChecked('#capacity-protection'));
+  await queue.uncheck('#capacity-protection');
+  assert.ok(await queue.isDisabled('#reserve-percent'));
+  assert.equal(posts.length, 0);
+  assert.equal(rolling.fake.chatCalls.length, 1);
+  await saveSettings(queue);
+  assert.deepEqual(posts, [{ capacityProtection: false }]);
+  assert.equal((await rolling.waitRun(heldId)).reviewScore, 60);
+  assert.equal(rolling.fake.chatCalls.length, 2);
+  await queue.reload();
+  await queue.locator('#config-summary').filter({ hasText: '容量保护已关' }).waitFor();
+  await toggleSettings(queue);
+  assert.ok(await queue.isChecked('#rolling') && await queue.isChecked('#idle-first'));
+  assert.ok(!await queue.isChecked('#capacity-protection') && await queue.isDisabled('#reserve-percent'));
+  await queue.check('#capacity-protection');
+  assert.ok(await queue.isEnabled('#reserve-percent'));
+  assert.equal(await queue.inputValue('#reserve-percent'), '80');
+  await saveSettings(queue);
+  assert.equal((await rolling.getState()).capacityProtection, true);
   await queue.close();
 
   // Short cooldown can be overridden manually. Long suspension requires a
