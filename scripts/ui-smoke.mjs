@@ -455,6 +455,39 @@ try {
   if (await parallelPage.inputValue('#score-number') !== '60') throw new Error('automatic pass should prefill 60');
   await parallelPage.close();
 
+  // Reproduce saving an existing 31-account schedule with all 33 selected.
+  const template = sampleAccounts()[0];
+  const many = Array.from({ length: 33 }, (_, i) => ({
+    ...template, id: `user-${i}`, pin: `codex/user-${i}`, user: `user${i}@example.com`, label: `Demo ${i}`,
+  }));
+  const large = await makeHarness(t, { accounts: many });
+  await large.call('/api/queue', { paused: true });
+  const pins = many.map(a => a.pin);
+  await large.call('/api/config', { count: 2, schedule: { enabled: true, targets: pins.slice(0, 31),
+    intervalMinutes: 180, modelId: 'codex/gpt-5.5', effort: 'low', count: 1 } });
+  const largePage = await browser.newPage();
+  largePage.setDefaultTimeout(8000);
+  await largePage.goto(large.base);
+  await toggleSettings(largePage);
+  assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 31);
+  await largePage.click('#targets-all');
+  assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 33);
+  await saveSettings(largePage);
+  await largePage.reload();
+  await toggleSettings(largePage);
+  assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 33);
+  await largePage.fill('#schedule-count', '2');
+  await saveSettings(largePage);
+  const updated = (await large.getState()).schedule;
+  assert.deepEqual(updated.targets, pins);
+  assert.equal(updated.intervalMinutes, 180);
+  assert.equal(updated.count, 2);
+  await largePage.check('#select-all');
+  await largePage.click('#start-btn');
+  await largePage.locator('#queued-count').filter({ hasText: '排队 66 项' }).waitFor();
+  assert.equal(large.fake.chatCalls.length, 0);
+  await largePage.close();
+
   // Periodic retests are configured at the top, get automatic timing scores and stop cleanly.
   const scheduleClock = { now: Date.UTC(2026, 11, 22, 7, 0, 0) };
   const scheduled = await makeHarness(t, { now: () => scheduleClock.now });

@@ -5,6 +5,7 @@ import { createEvalService } from '../lib/service.mjs';
 import { PELICAN_PROMPT, PROMPT_SHA256 } from '../lib/prompt.mjs';
 import { normaliseState } from '../lib/store.mjs';
 import { makeHarness, startRunAndWait, waitFor } from './helpers/harness.mjs';
+import { sampleAccounts } from './helpers/fake-gateway.mjs';
 
 function acct(state, pin) { return state.accounts.find((a) => a.pin === pin); }
 // These cases exercise the direct (non-rolling) scheduler. Rotation and its
@@ -511,6 +512,46 @@ test('test settings validate explicit min/max timing limits and survive restart 
 });
 
 
+test('large manual and scheduled batches keep all targets across restart and use the normal queue', async (t) => {
+  let clock = Date.UTC(2026, 11, 23, 12);
+  const base = sampleAccounts()[0];
+  const accounts = Array.from({ length: 100 }, (_, i) => ({
+    ...base, id: String(i), pin: 'codex/' + i, user: `user${i}@example.com`, label: `Account ${i}`,
+  }));
+  const pins = accounts.map(a => a.pin);
+  const h = await makeHarness(t, { accounts, now: () => clock });
+  await h.call('/api/queue', { paused: true });
+  const model = { modelId: 'codex/gpt-5.5', effort: 'low', count: 2 };
+  const schedule = { ...model, targets: [...pins, pins[0]], intervalMinutes: 180, enabled: true };
+  const saved = await h.call('/api/config', { concurrency: 3, schedule });
+  assert.deepEqual(saved.schedule.targets, pins);
+  const manual = await h.call('/api/runs', { ...model, accounts: [...pins, pins[0]] });
+  assert.equal(new Set(manual.runIds).size, 200);
+  await h.svc.close();
+
+  const svc = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, now: () => clock, log: () => {} });
+  try {
+    await withTestPort(port => svc.listen(port));
+    clock = saved.schedule.nextRunAt;
+    await svc.tickSchedule();
+    const res = await fetch(`http://127.0.0.1:${svc.port}/api/state`, { headers: { 'x-pelican-token': svc.token } });
+    const state = await res.json();
+    assert.deepEqual(state.schedule.targets, pins);
+    assert.equal(state.concurrency, 3);
+    assert.equal(state.runs.length, 400);
+    for (const source of ['manual', 'schedule']) {
+      const runs = state.runs.filter(r => r.source === source);
+      assert.equal(runs.length, 200);
+      assert.equal(new Set(runs.map(r => r.batchId)).size, 1);
+      assert.ok(runs.every(r => r.status === 'queued' && r.batchSize === 200));
+      assert.deepEqual(runs.map(r => r.accountPin).sort(), [...pins, ...pins].sort());
+    }
+    assert.equal(h.fake.chatCalls.length, 0);
+    clock = state.schedule.nextRunAt;
+    assert.equal((await svc.tickSchedule()).reason, 'busy');
+  } finally { await svc.close(); }
+});
+
 test('periodic tests are opt-in, save a snapshot, wait until due and apply normal timing scores', async (t) => {
   let clock = Date.UTC(2026, 11, 22, 3, 0, 0);
   const h = await makeHarness(t, { now: () => clock });
@@ -524,7 +565,6 @@ test('periodic tests are opt-in, save a snapshot, wait until due and apply norma
   for (const patch of [
     { intervalMinutes: 0 }, { intervalMinutes: -5 }, { intervalMinutes: 1.5 }, { intervalMinutes: 525601 }, { targets: [] },
     { targets: ['codex/missing'] }, { modelId: 'codex/not-a-model' }, { effort: 'xhigh' }, { count: 0 }, { count: 11 },
-    { targets: Array.from({ length: 33 }, (_, i) => 'codex/acct-' + i) },
   ]) {
     const bad = await h.request('/api/schedule', { ...valid, ...patch });
     assert.equal(bad.status, 400, JSON.stringify(patch));

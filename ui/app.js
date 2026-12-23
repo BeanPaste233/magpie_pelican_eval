@@ -318,6 +318,7 @@ function updateTargetCount() {
 }
 
 function renderTargets(pins) {
+  const selected = new Set(pins);
   const list = $('#schedule-targets');
   const settings = selectedModel(pickers[1]);
   list.replaceChildren();
@@ -327,7 +328,7 @@ function renderTargets(pins) {
     const cb = node('input');
     cb.type = 'checkbox';
     cb.value = pin;
-    cb.checked = pins.includes(pin);
+    cb.checked = selected.has(pin);
     const reason = mismatch(account, settings);
     cb.disabled = Boolean(reason) && !cb.checked;
     label.append(cb, node('span', '', (account?.label || pin) + (reason ? `（${reason}）` : '')));
@@ -481,7 +482,8 @@ async function saveConfig() {
   if (patch.schedule?.enabled) {
     if (!patch.schedule.targets.length) return invalid('请先勾选周期目标。', $('#targets-all'));
     if (!patch.schedule.modelId) return invalid('请选择周期模型。', $('#schedule-model'));
-    const unsupported = view.data.accounts.find((a) => patch.schedule.targets.includes(a.pin) && mismatch(a, patch.schedule));
+    const targets = new Set(patch.schedule.targets);
+    const unsupported = view.data.accounts.find((a) => targets.has(a.pin) && mismatch(a, patch.schedule));
     if (unsupported) return invalid(`${unsupported.label || unsupported.pin} 不匹配周期模型或思考等级。`, $('#schedule-model'));
   }
   if (patch.threshold !== undefined && patch.threshold !== view.data.threshold && button.dataset.armed !== '1') {

@@ -12,7 +12,7 @@
 
 - **账号范围**　支持 `codex` 和 `chatgpt-api` 订阅账号（`kind: "account"`）。不测试 API key。
 - **集中设置**　在顶部「测试配置」点「设置」，修改常规测试、评分、管理密钥、轮测、降智、限额和周期选项，统一点「保存设置」。更改评分阈值会提示在同一按钮上再次确认。未保存的设置不会用于正在运行的任务。
-- **额度与并发**　每个账号每批 1–10 次，最多同时执行 1–10 个请求。新安装默认并发 3，升级保留已保存值。手动、周期和自动复测都会消耗真实额度。后台巡检约每 15 秒执行一次，关闭网页后继续运行，需插件服务在线。
+- **额度与并发**　手动和周期测试均不设账号数量或单批测试总次数上限。每个账号每批 1–10 次，同时执行的请求数按并发设置（1–10）控制，超出并发的任务排队。新安装默认并发 3，升级保留已保存值。手动、周期和自动复测都会消耗真实额度。后台巡检约每 15 秒执行一次，关闭网页后继续运行，需插件服务在线。
 - **自动评分**　默认 60–120 秒含边界，完成耗时合格记 60 分，超出记 0 分并标记降智。评分阈值默认 60 分。可人工复评或覆盖状态。失败、限额和取消均不评分，不增减连续降智次数。插件不自动判图。
 
 ## 轮测与调度保护
@@ -80,7 +80,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.9.0.tgz
+PKG=magpie-pelican-eval-0.9.1.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -170,7 +170,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.9.0.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.9.1.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)
