@@ -23,6 +23,8 @@ async function saveSettings(p) {
 }
 const firstCard = (p) => p.locator('#account-A01');
 const review = (p) => firstCard(p).getByRole('button', { name: '查看 / 复评' }).first().click();
+const reviewDetails = (p) => p.locator('#review-meta dt').evaluateAll((keys) =>
+  Object.fromEntries(keys.map((key) => [key.textContent, key.nextElementSibling.textContent])));
 const configPosts = (p) => {
   const bodies = [];
   p.on('request', (req) => {
@@ -103,6 +105,9 @@ try {
   if (!(await page.locator('#review-status').textContent()).includes('自动评 0 分')) throw new Error('missing automatic degradation explanation');
   if (!(await page.inputValue('#score-note')).includes('自动评 0 分')) throw new Error('missing automatic zero note');
   if (!(await page.locator('#review-meta').textContent()).includes('最短合格时间 60 秒')) throw new Error('review missing threshold reason');
+  const unreported = await reviewDetails(page);
+  assert.equal(unreported['Magpie 排队'], '未报告');
+  assert.equal(unreported['评分耗时'], unreported['总耗时'] + '（按总耗时）');
   await page.screenshot({ path: '.test-tmp/ui-auto-time.png' });
   await page.fill('#score-number', '30');
   await page.fill('#score-note', 'UI smoke: low');
@@ -717,6 +722,119 @@ try {
   assert.equal((await rolling.getState()).capacityProtection, true);
   await queue.close();
 
+  // With a full 2-slot account, hold the response long enough to inspect the
+  // shared third slot. Only the 80 s net time fits the default 60–120 s range.
+  let boostNow = Date.now();
+  const boost = await makeHarness(t, { now: () => boostNow, runTimeoutMs: 20000, scheduleSweepMs: 86400000 });
+  boost.fake.state.lanes = { 'codex@a@example.com': { busy: 2, limit: 2, waiting: 0 } };
+  const answer = Promise.withResolvers();
+  t.after(answer.resolve);
+  const routes = new Map();
+  boost.fake.setChatHandler(async (call, res) => {
+    await answer.promise;
+    const queued = routes.size ? 0 : 70000;
+    boostNow += 80000 + queued;
+    routes.set(call.headers['x-magpie-session'], { done: true, queued, tries: [{ model: call.body.model, done: true }] });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '模拟回答' } }] }));
+  });
+  boost.fake.setRouteHandler((req, res, url) => {
+    const session = url.searchParams.get('session');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ session, route: routes.get(session) ?? null }));
+  });
+  const boostPage = await browser.newPage();
+  boostPage.setDefaultTimeout(8000);
+  const boostPosts = configPosts(boostPage);
+  await boostPage.goto(boost.base);
+  const boostCard = firstCard(boostPage);
+  await boostCard.waitFor();
+  await toggleSettings(boostPage);
+  assert.equal(await boostPage.isChecked('#boost-concurrency'), false);
+  assert.match(await boostPage.locator('#boost-help').innerText(), /滚动轮测.*管理密钥.*共享/);
+  await boostPage.check('#boost-concurrency');
+  await boostPage.click('#refresh');
+  await boostPage.locator('#refresh:enabled').waitFor();
+  assert.ok(await boostPage.isChecked('#boost-concurrency'));
+  assert.equal((await boost.getState()).boostConcurrency, false);
+  assert.deepEqual(boostPosts, []);
+  await saveSettings(boostPage);
+  assert.deepEqual(boostPosts, [{ boostConcurrency: true }]);
+  await boostPage.reload();
+  await boostPage.locator('#config-summary').filter({ hasText: '满载时临时并发 +1' }).waitFor();
+  const runBoost = boostCard.getByRole('button', { name: '单账号复测' });
+  await runBoost.click();
+  await boostCard.locator('.facts').filter({ hasText: '临时并发 +1 · 上限 3' }).waitFor();
+  assert.match(await boostPage.locator('#running-list').innerText(), /并发 \+1/);
+  assert.equal(await boostPage.locator('#running-count').textContent(), '1 / 3');
+  answer.resolve();
+  await boostCard.locator('.outcome').filter({ hasText: '净耗时 80.0 s' }).waitFor();
+  await boostCard.locator('.facts .pill.active').waitFor({ state: 'hidden' });
+  assert.equal(boost.fake.state.lanes['codex@a@example.com'].limit, 2);
+  assert.equal(await boostCard.locator('.score').textContent(), '60 分');
+  assert.match(await boostCard.locator('.trend-track button').getAttribute('title'), /净耗时 80[.]0 s/);
+  await boostCard.locator('.history-toggle').click();
+  assert.match(await boostCard.locator('.history-run .result-meta').innerText(), /净耗时 80[.]0 s.*临时并发上限 3/);
+  await review(boostPage);
+  await boostPage.locator('#review-panel').waitFor();
+  const measured = await reviewDetails(boostPage);
+  assert.equal(measured['临时并发上限'], '3');
+  assert.equal(measured['总耗时'], '150.0 s');
+  assert.equal(measured['Magpie 排队'], '70.0 s');
+  assert.equal(measured['评分耗时'], '80.0 s');
+  await boostPage.click('#score-save');
+  await boostPage.locator('#score-feedback').filter({ hasText: '评分已保存' }).waitFor();
+  assert.match((await reviewDetails(boostPage))['耗时判定'], /80[.]0 秒，在当前合格范围/);
+  await boostPage.click('#review-close');
+
+  // A failed restoration must stay visible even if the affected card is filtered out.
+  boost.fake.setConcurrencyHandler((call, res) => {
+    if (call.method === 'POST' && call.body.limit === 2) res.writeHead(503).end('unavailable');
+  });
+  await runBoost.click();
+  const warning = boostCard.locator('[role=alert]');
+  await warning.waitFor();
+  assert.equal(await boostCard.locator('.account-check .pill').textContent(), '等待恢复');
+  assert.match(await boostCard.locator('.facts').innerText(), /临时停调，等待恢复并发上限/);
+  assert.equal(await boostPage.locator('.running-row').count(), 0);
+  const problem = acct(await boost.getState(), 'codex/acct-a').boostError;
+  assert.ok(problem && (await warning.innerText()).includes(problem));
+  await boostPage.fill('#account-search', 'b@ex');
+  await boostPage.locator('#exceptions button').filter({ hasText: 'A01 并发异常' }).click();
+  assert.equal(await boostPage.evaluate(() => document.activeElement.id), 'account-A01');
+  await review(boostPage);
+  await boostPage.locator('#review-panel').waitFor();
+  assert.equal((await reviewDetails(boostPage))['Magpie 排队'], '0 ms');
+  assert.ok(await boostPage.isDisabled('#score-save'));
+  assert.match(await boostPage.locator('#review-hold').innerText(), /恢复后可保存评分/);
+  boost.fake.setConcurrencyHandler(null);
+  await boost.svc.tickSchedule();
+  await boostPage.locator('#score-save:enabled').waitFor();
+  await boostPage.click('#review-close');
+  await boostPage.click('#refresh');
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(boost.fake.state.lanes['codex@a@example.com'].limit, 2);
+
+  // Older records contain only the raw duration. Exercise both API shapes.
+  await boostPage.route('**/api/{state,runs/*}', async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const run of json.runs ?? [json]) {
+      delete run.queueMs;
+      delete run.scoreDurationMs;
+      delete run.boostLimit;
+    }
+    await route.fulfill({ response, json });
+  });
+  await boostPage.reload();
+  await boostCard.locator('.outcome').filter({ hasText: '80.0 s' }).waitFor();
+  await review(boostPage);
+  await boostPage.locator('#review-panel').waitFor();
+  const legacy = await reviewDetails(boostPage);
+  assert.equal(legacy['Magpie 排队'], '未报告');
+  assert.equal(legacy['评分耗时'], '80.0 s（按总耗时）');
+  await boostPage.close();
+
   // Short cooldown can be overridden manually. Long suspension requires a
   // passing probe, explicit restore or manual review before the next test.
   const suspensionClock = { now: Date.now() };
@@ -842,7 +960,7 @@ try {
   releaseDemo();
   await waitFor(async () => (await visual.getState()).runs.every((r) => r.status !== 'queued' && r.status !== 'running'));
 
-  console.log('UI smoke passed: key setup and removal, unified settings, rolling, capacity, pause, cancellation, suspension, manual restore, search, filters, card links, trend, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
+  console.log('UI smoke passed: key setup and removal, unified settings, rolling, capacity, temporary concurrency boost and restore warning, queue-adjusted scoring, pause, cancellation, suspension, manual restore, search, filters, card links, trend, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

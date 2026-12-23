@@ -46,11 +46,11 @@
           <label class="field"><span>最短合格时间（秒）</span><input id="min-seconds" type="number" min="0" max="86400" step="1" inputmode="numeric" required></label>
           <label class="field"><span>最长合格时间（秒）</span><input id="max-seconds" type="number" min="1" max="86400" step="1" inputmode="numeric" required></label>
         </div>
-        <p class="help">耗时在范围内（含边界）默认评 60 分，超出范围评 0 分并标记降智。时间门限只影响之后完成的测试。有管理密钥时，低于评分阈值会尝试停止调度，手动覆盖或恢复的账号除外。</p>
+        <p class="help">评分时自动扣除 Magpie 报告的排队时间，未报告时按总耗时计算。耗时在范围内（含边界）默认评 60 分，超出范围评 0 分并标记降智。时间门限只影响之后完成的测试。有管理密钥时，低于评分阈值会尝试停止调度，手动覆盖或恢复的账号除外。</p>
       </section>
       <section id="admin-fields" class="setting">
         <h3>管理密钥</h3>
-        <p class="help">本机管理密钥用于联动 Magpie 账号开关。未配置时只测试和评分。</p>
+        <p class="help">本机管理密钥用于联动 Magpie 账号开关和临时调整账号并发上限。未配置时只测试和评分。</p>
         <input id="admin-key" type="password" aria-label="本机管理密钥" autocomplete="off" spellcheck="false" placeholder="粘贴本机管理密钥，保存后不回显">
         <label class="check-line"><input id="admin-clear" type="checkbox">清除已保存的本机密钥</label>
         <details class="details">
@@ -70,6 +70,8 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <label class="field"><span>每个模型保留正常调度的比例（%）</span><input id="reserve-percent" type="number" min="0" max="100" step="1" inputmode="numeric" required></label>
         <p class="help">滚动轮测时，有管理密钥才会临时停调测试账号，不强制迁移会话。</p>
         <p class="help" id="capacity-help"></p>
+        <label class="check-line"><input type="checkbox" id="boost-concurrency" aria-describedby="boost-help">满载时临时增加 1 个并发名额</label>
+        <p class="help" id="boost-help">需启用滚动轮测并配置管理密钥。自动优先选择空闲账号，忙时先用已有空位。仅在满载且无人排队时加额，名额与其他请求共享，测试后恢复原上限。已有排队或管理接口不可用时等待空闲。测试并发数和容量保护仍按原设置执行。</p>
       </section>
       <section class="setting">
         <div class="section-head"><h3>降智冷却与长期停调</h3><label class="check-line"><input type="checkbox" id="cooldown-enabled">短间隔复测</label></div>
@@ -181,8 +183,9 @@ magpie gateway-key admin &lt;id&gt; local</pre>
       </div>
       <div class="review-side">
         <div class="section-head"><h3>评审信息</h3><label class="check-line"><input id="blind-toggle" type="checkbox">隐藏账号名</label></div>
-        <dl id="review-meta" class="meta"></dl>
-        <div id="score-form" class="score-form" role="group" aria-label="人工评分与调度">
+          <dl id="review-meta" class="meta"></dl>
+          <p id="review-hold" class="inline-status" role="status"></p>
+          <div id="score-form" class="score-form" role="group" aria-label="人工评分与调度">
           <div class="form-row">
             <div class="field grow"><span>人工评分（0–100）</span>
               <div class="score-inputs">

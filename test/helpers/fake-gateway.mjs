@@ -17,6 +17,8 @@ function readBody(req) {
 export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' } = {}) {
   const state = {
     accounts: structuredClone(accounts || []),
+    providers: [{ id: 'codex', maxConcurrency: 3, pluginConcurrency: 0, accountConcurrency: { 'a@example.com': 2 } }],
+    concurrencyCalls: [],
     chatCalls: [],
     adminCalls: [],
     adminAttempts: [],
@@ -24,9 +26,46 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
   };
   let chatHandler = null;
   let routeHandler = null;
+  let concurrencyHandler = null;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     try {
+      if ((req.method === 'GET' && url.pathname === '/v1/magpie/admin/providers') ||
+          (req.method === 'POST' && url.pathname === '/v1/magpie/admin/provider/accountconcurrency')) {
+        const body = req.method === 'POST' ? await readBody(req) : null;
+        const call = { method: req.method, body, authorization: req.headers.authorization || '' };
+        state.concurrencyCalls.push(call);
+        res.setHeader('content-type', 'application/json');
+        if (call.authorization !== 'Bearer ' + adminKey) {
+          res.writeHead(401).end(JSON.stringify({ error: 'bad admin key' }));
+          return;
+        }
+        if (concurrencyHandler) {
+          await concurrencyHandler(call, res);
+          if (res.headersSent || res.destroyed) return;
+        }
+        if (req.method === 'GET') {
+          res.end(JSON.stringify({ providers: state.providers }));
+          return;
+        }
+        const { id, account, limit } = body || {};
+        const provider = state.providers.find(p => p.id === id);
+        if (!provider || !state.accounts.some(a => a.provider === id && a.user === account)) {
+          res.writeHead(404).end(JSON.stringify({ error: 'no such account' }));
+          return;
+        }
+        if (limit !== null && (!Number.isInteger(limit) || limit < 0)) {
+          res.writeHead(400).end(JSON.stringify({ error: 'invalid limit' }));
+          return;
+        }
+        provider.accountConcurrency ??= {};
+        if (limit === null) delete provider.accountConcurrency[account];
+        else provider.accountConcurrency[account] = limit;
+        const lane = state.lanes?.[id + '@' + account.toLowerCase()];
+        if (lane) lane.limit = limit ?? provider.maxConcurrency;
+        res.end('{}');
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/v1/magpie/concurrency' && (state.lanes || state.active)) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ object: 'concurrency', data: state.lanes || {}, active: state.active || [] }));
@@ -35,6 +74,11 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
       if (req.method === 'GET' && url.pathname === '/v1/magpie/accounts') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ object: 'list', data: state.accounts }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/magpie/usage/requests' && state.usage) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ rows: state.usage(url.searchParams) }));
         return;
       }
       if (req.method === 'GET' && url.pathname === '/v1/magpie/route') {
@@ -113,6 +157,7 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
     state,
     adminKey,
     get chatCalls() { return state.chatCalls; },
+    get concurrencyCalls() { return state.concurrencyCalls; },
     get adminCalls() { return state.adminCalls; },
     get adminAttempts() { return state.adminAttempts; },
     get accounts() { return state.accounts; },
@@ -124,6 +169,7 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
     },
     setChatHandler(fn) { chatHandler = fn; },
     setRouteHandler(fn) { routeHandler = fn; },
+    setConcurrencyHandler(fn) { concurrencyHandler = fn; },
     get routeCalls() { return state.routeCalls; },
     async close() {
       await new Promise((resolve) => server.close(() => resolve()));

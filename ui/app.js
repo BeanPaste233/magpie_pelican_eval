@@ -50,6 +50,7 @@ const view = {
   selectedPins: new Set(),
   selectedRunId: null,
   selectedRun: null,
+  savingScore: false,
   expandedAccounts: new Set(),
   codes: new Map(),
   rows: [],
@@ -83,6 +84,14 @@ function formatDuration(ms) {
   if (ms === null || ms === undefined) return '—';
   if (ms < 1000) return ms + ' ms';
   return (ms / 1000).toFixed(1) + ' s';
+}
+function scoreDuration(run) {
+  return run.scoreDurationMs ?? run.durationMs;
+}
+function resultDuration(run) {
+  const ms = scoreDuration(run);
+  if (ms == null) return '';
+  return (run.queueMs > 0 && run.scoreDurationMs != null ? '净耗时 ' : '') + formatDuration(ms);
 }
 function usageText(usage) {
   if (!usage) return '—';
@@ -262,7 +271,8 @@ const numberFields = {
   streakLimit: '#streak-limit', suspensionDays: '#suspension-days',
 };
 const switches = {
-  rolling: '#rolling', idleFirst: '#idle-first', capacityProtection: '#capacity-protection', cooldownEnabled: '#cooldown-enabled',
+  rolling: '#rolling', idleFirst: '#idle-first', capacityProtection: '#capacity-protection',
+  boostConcurrency: '#boost-concurrency', cooldownEnabled: '#cooldown-enabled',
 };
 const unitFactors = { minutes: 1, hours: 60, days: 1440 };
 
@@ -428,6 +438,8 @@ function renderConfig() {
     `${m.modelId || '暂无模型'} · ${m.effort || '默认'} × ${m.count}`, `并发 ${d.concurrency}`,
     `阈值 ${d.threshold} 分 · ${d.minSeconds}–${d.maxSeconds} 秒`,
     !d.rolling ? '滚动已关' : d.capacityProtection ? `滚动 · 保留 ${d.reservePercent}%` : '滚动 · 容量保护已关',
+    !d.boostConcurrency ? '临时加额已关' : !d.rolling ? '临时加额待启用滚动轮测'
+      : !d.adminConfigured ? '临时加额待配置管理密钥' : '满载时临时并发 +1',
     d.cooldownEnabled ? `冷却 ${formatInterval(d.firstRetryMinutes)} / ${formatInterval(d.secondRetryMinutes)}` : '短冷却已关',
     `连续 ${d.streakLimit} 次停调 ${d.suspensionDays} 天`,
     d.recovery.enabled ? '限额恢复复测' : '限额复测已关',
@@ -543,9 +555,11 @@ function bindConfig() {
 const states = {
   all: ['全部', 'neutral'], running: ['测试中', 'active'], pending: ['待测', 'neutral'],
   passed: ['已通过', 'ok'], degraded: ['降智', 'bad'], suspended: ['长期停调', 'bad'],
-  limited: ['限额', 'warn'], off: ['已关闭', 'neutral'],
+  limited: ['限额', 'warn'], restoring: ['等待恢复', 'warn'], off: ['已关闭', 'neutral'],
 };
 const busy = (r) => r.status === 'queued' || r.status === 'running';
+const gateHeld = (a) => a.testingOff || a.boostLimit != null;
+const restorable = (a) => a.gate?.ownedOff && !gateHeld(a);
 const scored = (r) => r.status === 'done' && Number.isFinite(r.reviewScore);
 const passed = (r) => scored(r) && (r.reviewState ? r.reviewState === 'schedulable' : r.reviewScore >= view.data.threshold);
 const sourceLabel = (r) => ({ schedule: '周期', recovery: '限额自动复测', cooldown: '降智复测' }[r.source] || '手动');
@@ -558,6 +572,7 @@ function makeButton(text, cls, click) {
 }
 
 function rowState(a, running, queued, records) {
+  if (!running && a.testingOff && a.boostLimit != null && a.boostError) return 'restoring';
   if (running || a.testingOff) return 'running';
   if (a.suspendedUntil) return 'suspended';
   if (a.rateLimited) return 'limited';
@@ -602,9 +617,9 @@ function jumpTo(row) {
   target.scrollIntoView({ block: 'center' });
 }
 
-function locateButton(row, label, cls) {
+function locateButton(row, label, cls, detail = '') {
   const btn = makeButton(label, cls, () => jumpTo(row));
-  btn.title = `定位 ${row.code} · ${row.account.label || row.pin}`;
+  btn.title = [`定位 ${row.code}`, row.account.label || row.pin, detail].filter(Boolean).join(' · ');
   btn.setAttribute('aria-label', btn.title);
   return btn;
 }
@@ -637,8 +652,9 @@ function renderBoard() {
     counts[state] = (counts[state] || 0) + 1;
     if (state === 'running') {
       const line = node('div', 'running-row');
-      const locate = locateButton(row, code, 'running-account');
-      locate.append(node('span', '', account.label || row.pin));
+      const boost = account.boostLimit != null && !account.boostError ? '并发 +1' : '';
+      const locate = locateButton(row, code, 'running-account', boost);
+      locate.append(node('span', '', [boost, account.label || row.pin].filter(Boolean).join(' · ')));
       line.append(locate);
       if (running) {
         const stage = node('span', 'run-stage');
@@ -663,6 +679,10 @@ function renderBoard() {
   const filters = $('#account-filters');
   filters.replaceChildren();
   exceptions.replaceChildren();
+  for (const row of view.rows) {
+    if (!row.account.boostError) continue;
+    exceptions.append(locateButton(row, `${row.code} 并发异常`, 'pill bad', row.account.boostError));
+  }
   for (const [key, [label, tone]] of Object.entries(states)) {
     const exceptional = !['all', 'running', 'passed', 'pending'].includes(key);
     if (exceptional && !counts[key] && view.filter !== key) continue;
@@ -670,7 +690,8 @@ function renderBoard() {
     const filter = makeButton(text, 'filter', () => { view.filter = key; filterCards(); });
     filter.dataset.filter = key;
     filters.append(filter);
-    if (exceptional && counts[key]) {
+    // A pending restore already has an account-specific warning above.
+    if (exceptional && counts[key] && key !== 'restoring') {
       exceptions.append(makeButton(text, `pill ${tone}`, () => {
         setFilter(key);
         $('#accounts').scrollIntoView({ block: 'start' });
@@ -728,6 +749,7 @@ function filterCards() {
 }
 
 function gateInfo(account) {
+  if (account.testingOff && account.boostError && account.boostLimit != null) return { tone: 'warn', text: '临时停调，等待恢复并发上限' };
   if (account.testingOff) return { text: '测试期间临时停调' };
   const g = account.gate || {};
   if (!view.data.adminConfigured && !g.ownedOff) return { text: account.on ? '仅评分 · 开关已开启' : '仅评分 · 开关已关闭' };
@@ -756,11 +778,13 @@ async function reapplyAccount(pin, button) {
 }
 
 function timingAssessment(run) {
-  if (!run || run.status !== 'done' || run.durationMs === null || run.durationMs === undefined) return null;
+  if (!run || run.status !== 'done') return null;
+  const ms = scoreDuration(run);
+  if (ms == null) return null;
   const min = view.data?.minSeconds ?? 60;
   const max = view.data?.maxSeconds ?? 120;
-  const actual = run.durationMs < 1000 ? Math.round(run.durationMs) + ' 毫秒' : (run.durationMs / 1000).toFixed(1) + ' 秒';
-  const inRange = run.durationMs >= min * 1000 && run.durationMs <= max * 1000;
+  const actual = ms < 1000 ? Math.round(ms) + ' 毫秒' : (ms / 1000).toFixed(1) + ' 秒';
+  const inRange = ms >= min * 1000 && ms <= max * 1000;
   if (run.reviewSource === 'timing') {
     if (run.reviewScore === 0) {
       return { tone: 'bad', label: '耗时超限 · 已降智', reason: run.reviewReason || `耗时 ${actual}，不在合格范围 ${min}–${max} 秒内；已自动记 0 分并停止调度，可人工重新评分。` };
@@ -860,8 +884,8 @@ function buildHistoryRow(run) {
   info.append(head);
   const detail = node('div', 'history-detail');
   detail.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
-  const parts = [];
-  if (run.durationMs != null) parts.push(formatDuration(run.durationMs));
+  const parts = [resultDuration(run)].filter(Boolean);
+  if (run.boostLimit != null) parts.push(`临时并发上限 ${run.boostLimit}`);
   if (run.usage?.total != null) parts.push(run.usage.total + ' tokens');
   if (parts.length) detail.append(node('span', 'result-meta', parts.join(' · ')));
   detail.title = run.model;
@@ -886,7 +910,7 @@ function buildTrend(records) {
     const tone = !run ? 'blank' : scored(run) ? passed(run) ? 'ok' : 'bad' : run.failureKind === 'rate_limit' ? 'warn' : 'skip';
     const mark = run ? makeButton({ ok: '✓', bad: '×', warn: '!', skip: '–' }[tone], tone, () => loadRun(run.id)) : node('span', tone);
     if (run) {
-      mark.title = [formatTime(run.createdAt), statusName(run), run.durationMs != null && formatDuration(run.durationMs)].filter(Boolean).join(' · ');
+      mark.title = [formatTime(run.createdAt), statusName(run), resultDuration(run)].filter(Boolean).join(' · ');
       mark.setAttribute('aria-label', '查看记录 ' + mark.title);
     }
     track.append(mark);
@@ -956,10 +980,19 @@ function buildCard(row) {
   const plan = [account.providerName || account.provider, account.plan].filter(Boolean).join(' · ');
   const gate = gateInfo(account);
   facts.append(node('span', 'help', plan), node('span', gate.tone || '', gate.text));
-  if (gate.action) {
+  if (gate.action && !gateHeld(account)) {
     facts.append(makeButton(gate.action, 'btn small', (btn) => reapplyAccount(pin, btn)));
   }
+  if (account.boostLimit != null) {
+    facts.append(account.boostError ? node('span', 'pill warn', `临时并发上限 ${account.boostLimit}`)
+      : node('span', 'pill active', `临时并发 +1 · 上限 ${account.boostLimit}`));
+  }
   wrap.append(facts);
+  if (account.boostError) {
+    const warning = node('p', 'help error-text', account.boostError);
+    warning.setAttribute('role', 'alert');
+    wrap.append(warning);
+  }
   const outcome = node('div', 'outcome');
   const latest = records.find((r) => !busy(r));
   const topLine = node('div', 'heading');
@@ -970,7 +1003,7 @@ function buildCard(row) {
   outcome.append(topLine);
   if (latest) {
     const parts = [sourceLabel(latest), latest.modelName || latest.model, latest.effort || '默认',
-      latest.durationMs != null && formatDuration(latest.durationMs), formatTime(latest.finishedAt || latest.createdAt)];
+      resultDuration(latest), formatTime(latest.finishedAt || latest.createdAt)];
     outcome.append(node('p', 'help', parts.filter(Boolean).join(' · ')));
     if (latest.error && latest.failureKind !== 'rate_limit') outcome.append(node('p', 'help error-text', latest.error));
   }
@@ -1067,7 +1100,10 @@ function renderReviewMetaSection() {
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
   add('状态', statusName(run));
-  add('耗时', formatDuration(run.durationMs));
+  if (run.boostLimit != null) add('临时并发上限', run.boostLimit);
+  add('总耗时', formatDuration(run.durationMs));
+  add('Magpie 排队', run.queueMs == null ? '未报告' : formatDuration(run.queueMs));
+  add('评分耗时', formatDuration(scoreDuration(run)) + (run.queueMs == null && run.durationMs != null ? '（按总耗时）' : ''));
   const timing = timingAssessment(run);
   add('耗时判定', timing ? timing.reason : '—');
   add('用量', usageText(run.usage));
@@ -1075,6 +1111,15 @@ function renderReviewMetaSection() {
   add('题面', run.promptId);
   if (run.responseProvider || run.responseModel) add('实际响应', [run.responseProvider, run.responseModel].filter(Boolean).join(' / '));
   if (run.error && run.failureKind !== 'rate_limit') add('错误', run.error);
+}
+
+function updateReviewAccess() {
+  if (view.selectedRun?.status !== 'done') return;
+  const account = view.data.accounts.find((a) => a.pin === view.selectedRun.accountPin);
+  const held = account && gateHeld(account);
+  $('#score-save').disabled = view.savingScore || held;
+  setInline($('#review-hold'), !held ? '' : account.boostError && account.boostLimit != null
+    ? '临时并发上限尚未恢复，恢复后可保存评分。' : '该账号正在测试，结束后可保存评分。');
 }
 
 function renderReview() {
@@ -1112,6 +1157,8 @@ function renderReview() {
 
   const form = $('#score-form');
   form.hidden = run.status !== 'done';
+  $('#review-hold').textContent = '';
+  updateReviewAccess();
   $('#score-feedback').textContent = '';
   if (run.status === 'done') {
     const initial = run.reviewScore !== null && run.reviewScore !== undefined ? run.reviewScore : (view.data ? view.data.threshold : 60);
@@ -1204,8 +1251,8 @@ async function submitScore() {
   const body = { runId: view.selectedRun.id, score, note: $('#score-note').value || '' };
   const override = $('#state-override').value;
   if (override) body.state = override;
-  const save = $('#score-save');
-  save.disabled = true;
+  view.savingScore = true;
+  updateReviewAccess();
   setInline($('#score-feedback'), '正在保存并应用…', '');
   try {
     const result = await api('/api/scores', body);
@@ -1224,11 +1271,14 @@ async function submitScore() {
   } catch (error) {
     setInline($('#score-feedback'), error.message, 'error');
     showNotice(error.message);
-  } finally { save.disabled = false; }
+  } finally {
+    view.savingScore = false;
+    updateReviewAccess();
+  }
 }
 
 async function restoreOwned(button) {
-  const owned = view.data.accounts.filter((a) => a.gate?.ownedOff && !a.testingOff).length;
+  const owned = view.data.accounts.filter(restorable).length;
   if (!owned) { setInline($('#restore-feedback'), '没有由本插件关闭的账号。', ''); return; }
   if (button.dataset.armed !== '1') {
     arm(button, '确认恢复账号');
@@ -1247,7 +1297,7 @@ async function restoreOwned(button) {
 }
 
 function updateRestoreButton() {
-  const owned = view.data.accounts.filter((a) => a.gate?.ownedOff && !a.testingOff).length;
+  const owned = view.data.accounts.filter(restorable).length;
   const btn = $('#restore-owned');
   btn.hidden = owned === 0;
   btn.disabled = owned === 0;
@@ -1302,6 +1352,7 @@ async function loadState() {
       renderAccounts();
       view.signature = signature;
       updateRestoreButton();
+      updateReviewAccess();
     } else updateRunProgress();
     return true;
   } catch (error) {
