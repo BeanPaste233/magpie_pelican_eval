@@ -93,7 +93,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
           <label class="field"><span>复测模型</span><select id="recovery-model"></select></label>
           <label class="field"><span>思考等级</span><select id="recovery-effort"></select></label>
         </div>
-        <p class="help">按重置时间复测一次，未提供时间时约 15 分钟后检查。再次限额会重新等待，手动测试成功会取消待执行的复测。</p>
+        <p class="help">仅在上游明确提示用量受限时复测。优先采用重置或重试时间，未提供时约 15 分钟后检查。普通 429、排队和并发限制不触发限额复测。</p>
         <p id="recovery-summary" class="schedule-summary"></p>
         <p id="recovery-last" class="help"></p>
       </section>

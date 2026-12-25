@@ -601,7 +601,10 @@ try {
   await limitedPage.screenshot({ path: '.test-tmp/ui-rate-limit.png', fullPage: true });
   await firstCard(limitedPage).getByRole('button', { name: '查看', exact: true }).click();
   await limitedPage.locator('#review-panel').waitFor({ state: 'visible' });
-  if (await limitedPage.locator('#review-title').textContent() !== '账号限额') throw new Error('limited review title missing');
+  if (await limitedPage.locator('#review-title').textContent() !== '用量受限') throw new Error('limited review title missing');
+  assert.equal((await reviewDetails(limitedPage))['网关响应'], 'HTTP 429');
+  assert.match((await reviewDetails(limitedPage))['判定依据'], /usage_limit_reached/);
+  assert.match(await firstCard(limitedPage).locator('.limit-info').textContent(), /上游建议重试/);
   const limitedModal = await limitedPage.locator('#review-panel').textContent();
   if (!limitedModal.includes('本次没有可评分的回答') || limitedModal.includes(rawLimit) || limitedModal.includes('{')) throw new Error('limited review should be compact and clean');
   await limitedPage.locator('#review-close').click();
@@ -610,6 +613,20 @@ try {
   assert.equal(await firstCard(limitedPage).locator('.limit-info').count(), 0);
   assert.equal(await firstCard(limitedPage).locator('.pass-rate').innerText(), '有效通过率 100% (1/1)');
   if ((await limited.getState()).accounts.find((a) => a.pin === 'codex/acct-a').rateLimited !== false) throw new Error('successful retest should clear limited marker');
+  limited.fake.setChatHandler((_, res) => {
+    res.writeHead(429, { 'retry-after': '30' }).end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'Too many requests ' + rawLimit } }));
+  });
+  await firstCard(limitedPage).getByRole('button', { name: '单账号复测' }).click();
+  await firstCard(limitedPage).locator('.outcome').filter({ hasText: '请求限流' }).waitFor();
+  assert.equal(await firstCard(limitedPage).locator('.limit-info').count(), 0);
+  assert.match(await firstCard(limitedPage).locator('.score').innerText(), /上次 60 分/);
+  assert.ok(!(await limitedPage.locator('body').textContent()).includes(rawLimit));
+  assert.equal((await limited.getState()).recovery.pendingCount, 0);
+  await firstCard(limitedPage).getByRole('button', { name: '查看', exact: true }).click();
+  await limitedPage.locator('#review-panel').waitFor();
+  assert.equal(await limitedPage.locator('#review-title').textContent(), '请求限流');
+  assert.equal((await reviewDetails(limitedPage))['网关响应'], 'HTTP 429');
+  assert.match(await limitedPage.locator('#review-status').textContent(), /无法据此判断账号剩余额度/);
   await limitedPage.close();
 
   // Recovery configuration is saved and its automatic test runs when the reset arrives.
@@ -664,7 +681,7 @@ try {
   recoveryState = await waitFor(async () => {
     const s = await recovery.getState();
     const run = s.runs.find((r) => r.source === 'recovery');
-    return run?.status === 'running' && acct(s, 'codex/acct-a').recoveryInFlight ? s : null;
+    return releaseHeldRecovery && run?.status === 'running' && acct(s, 'codex/acct-a').recoveryInFlight ? s : null;
   });
   if (recovery.fake.chatCalls.length !== 2) throw new Error('recovery test did not send exactly one extra request');
   await firstCard(recoveryPage).locator('.limit-info').filter({ hasText: '自动复测中' }).waitFor();
@@ -682,7 +699,7 @@ try {
   if (recCalls[0].body.reasoning_effort !== 'high') throw new Error('manual test should have used the separately selected high effort');
   if ((await recoveryPage.locator('body').textContent()).includes('RAW_RECOVERY_UI')) throw new Error('raw limited response leaked into recovery UI');
   await recoveryPage.locator('.history-toggle').click();
-  assert.match(await recoveryPage.locator('.history-run').last().innerText(), /限额/);
+  assert.match(await recoveryPage.locator('.history-run').last().innerText(), /用量受限/);
   await recoveryPage.close();
 
   // Rolling isolation and genuine capacity waits use the backend scheduler.

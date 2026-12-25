@@ -911,14 +911,21 @@ test('saved hour schedules migrate to minutes without changing their timing', ()
   assert.equal(invalid.settings.minSeconds, 60);
   assert.equal(invalid.settings.maxSeconds, 120);
   const legacyState = normaliseState({
-    settings: {}, schedule: {},
-    accounts: { 'codex/acct-a': { rateLimitAt: 1000, rateLimitResetAt: 5000 }, 'codex/acct-b': { rateLimitAt: 1000, rateLimitResetAt: null } },
+    accounts: { 'codex/acct-a': { score: 60, rateLimitAt: 1000, rateLimitResetAt: 5000, recoveryPending: true, recoveryDueAt: 5000 },
+      'codex/acct-b': { rateLimitAt: 1000, rateLimitResetAt: null, recoveryInFlightRunId: 'probe' } },
+    runs: [{ id: 'old', accountPin: 'codex/acct-a', status: 'failed', failureKind: 'rate_limit' },
+      { id: 'probe', accountPin: 'codex/acct-b', status: 'queued', source: 'recovery' }],
   });
   assert.deepEqual(legacyState.recovery, { enabled: true, modelId: '', effort: null, lastRunAt: null, lastError: null });
-  assert.equal(legacyState.accounts['codex/acct-a'].recoveryPending, true);
-  assert.equal(legacyState.accounts['codex/acct-a'].recoveryDueAt, 5000);
-  assert.equal(legacyState.accounts['codex/acct-b'].recoveryPending, true);
-  assert.equal(legacyState.accounts['codex/acct-b'].recoveryDueAt, 1000);
+  for (const a of Object.values(legacyState.accounts)) {
+    assert.equal(a.rateLimitAt, null);
+    assert.equal(a.recoveryPending, false);
+    assert.equal(a.recoveryDueAt, null);
+    assert.equal(a.recoveryInFlightRunId, null);
+  }
+  assert.equal(legacyState.accounts['codex/acct-a'].score, 60);
+  assert.equal(legacyState.runs[0].failureKind, 'unverified');
+  assert.equal(legacyState.runs[1].status, 'cancelled');
   const disabledLegacy = normaliseState({ recovery: { enabled: false }, accounts: { 'codex/acct-a': { rateLimitAt: 1000, rateLimitResetAt: 5000 } } });
   assert.equal(disabledLegacy.recovery.enabled, false);
   assert.equal(disabledLegacy.accounts['codex/acct-a'].recoveryPending, false);
@@ -1011,6 +1018,63 @@ test('time gate includes both boundaries; passing answers get 60 and just-outsid
   assert.equal(acct(state, 'codex/acct-b').on, false);
   assert.equal(acct(state, 'chatgpt-api/acct-c').on, false);
   assert.deepEqual(h.fake.adminCalls.map((c) => c.action), ['off', 'off']);
+});
+
+test('a generic 429 on a Pro account leaves its score and next scheduled test intact', async (t) => {
+  let clock = Date.now();
+  const accounts = sampleAccounts();
+  accounts[0].plan = 'prolite';
+  const h = await makeHarness(t, { accounts, now: () => clock, scheduleSweepMs: 86400000 });
+  await allowFastTimer(h);
+  const pin = 'codex/acct-a';
+  const request = { accounts: [pin], modelId: 'codex/gpt-5.5', count: 1 };
+  await startRunAndWait(h, request);
+  const { schedule } = await h.call('/api/schedule', { enabled: true, intervalMinutes: 180, targets: [pin], modelId: request.modelId, count: 1 });
+  h.fake.setChatHandler((_, res) => {
+    res.writeHead(429, { 'retry-after': '60' }).end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'Too many requests', debug: 'RAW_PROVIDER' } }));
+  });
+  const { runs: [run] } = await startRunAndWait(h, request);
+  assert.equal(run.failureKind, 'throttled');
+  assert.equal(run.failureStatus, 429);
+  assert.equal(run.reviewScore, null);
+  const a = acct(await h.getState(), pin);
+  assert.equal(a.score, 60);
+  assert.equal(a.rateLimited, false);
+  assert.equal(a.recoveryPending, false);
+  assert.equal(a.on, true);
+  assert.equal(h.fake.adminCalls.length, 0);
+  clock += 16 * 60000;
+  assert.equal((await h.svc.tickRecovery()).created, 0);
+  assert.equal(h.fake.chatCalls.length, 2);
+  assert.ok(!JSON.stringify(await h.call('/api/runs/' + run.id)).includes('RAW_PROVIDER'));
+  h.fake.setChatHandler(null);
+  clock = schedule.nextRunAt;
+  assert.equal((await h.svc.tickSchedule()).created, 1);
+  const scheduled = (await h.getState()).runs.find(r => r.source === 'schedule');
+  assert.equal((await h.waitRun(scheduled.id)).status, 'done');
+});
+
+test('a real usage refusal without a reset is probed once and an unrelated 429 cannot renew it', async (t) => {
+  let clock = Date.now();
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
+  await allowFastTimer(h);
+  const pin = 'codex/acct-a';
+  h.fake.setChatHandler((_, res) => {
+    const type = h.fake.chatCalls.length === 1 ? 'usage_limit_reached' : 'rate_limit_error';
+    res.writeHead(429).end(JSON.stringify({ error: { type } }));
+  });
+  const { runs: [first] } = await startRunAndWait(h, { accounts: [pin], modelId: 'codex/gpt-5.5' });
+  assert.equal(first.limitEvidence, 'usage_limit_reached');
+  const account = acct(await h.getState(), pin);
+  assert.equal(account.limitTiming, 'fallback');
+  assert.equal(account.recoveryDueAt, clock + 900000);
+  clock += 900000;
+  const probe = await h.svc.tickRecovery();
+  assert.equal((await h.waitRun(probe.runIds[0])).failureKind, 'throttled');
+  assert.equal(acct(await h.getState(), pin).rateLimited, false);
+  clock += 900000;
+  assert.equal((await h.svc.tickRecovery()).created, 0);
+  assert.equal(h.fake.chatCalls.length, 2);
 });
 
 test('rate-limited account gets a compact marker, clean failed run, clears on success and is skipped by periodic tests', async (t) => {

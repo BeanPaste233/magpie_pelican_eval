@@ -103,7 +103,10 @@ function usageText(usage) {
   return parts.length ? parts.join(' · ') : '—';
 }
 function statusName(run) {
-  if (run.failureKind === 'rate_limit') return '限额';
+  if (run.failureKind === 'rate_limit') return run.status === 'cancelled' ? '因限额跳过' : '用量受限';
+  if (run.failureKind === 'throttled') return '请求限流';
+  if (run.failureKind === 'busy') return '并发或容量受限';
+  if (run.failureKind === 'unverified') return '旧版标记待核实';
   if (run.status === 'queued') return '排队中';
   if (run.status === 'running') return '生成中';
   if (run.status === 'done') return run.reviewedAt ? ('已评分 · ' + run.reviewScore + ' 分') : '待评分';
@@ -112,7 +115,7 @@ function statusName(run) {
   return run.status;
 }
 function statusTone(run) {
-  if (run.failureKind === 'rate_limit') return 'warn';
+  if (['rate_limit', 'throttled', 'busy', 'unverified'].includes(run.failureKind)) return 'warn';
   if (run.status === 'failed') return 'bad';
   if (run.status === 'cancelled') return 'neutral';
   if (run.status === 'done') return run.reviewedAt ? 'neutral' : 'warn';
@@ -985,8 +988,11 @@ function addRetestInfo(wrap, account) {
   const title = account.recoveryInFlight ? '限额 · 自动复测中' : account.recoveryPending ? '限额 · 等待自动复测' : '限额 · 可手动复测';
   const when = account.recoveryDueAt || account.rateLimitResetAt;
   info.append(node('span', 'pill warn', title));
-  if (when) info.append(`${account.recoveryDueAt ? '预计' : '重置'} ${formatTime(when)}`);
-  info.title = `触发于 ${formatTime(account.rateLimitAt)} · 已自动复测 ${account.recoveryAttempts || 0} 次。限额不改变评分。`;
+  if (when) {
+    const source = { reset: '上游重置时间', retry: '上游建议重试', fallback: '默认间隔' }[account.limitTiming];
+    info.append(`${account.recoveryDueAt ? '复测' : '参考时间'} ${formatTime(when)}${source ? `（${source}）` : ''}`);
+  }
+  info.title = `触发于 ${formatTime(account.rateLimitAt)} · 已自动复测 ${account.recoveryAttempts || 0} 次。复测时间不代表套餐余额。`;
   wrap.append(info);
   if (account.recoveryLastError) wrap.append(node('p', 'help error-text', account.recoveryLastError));
 }
@@ -1152,6 +1158,10 @@ function renderReviewMetaSection() {
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
   add('状态', statusName(run));
+  if (run.failureStatus) add('网关响应', `HTTP ${run.failureStatus}`);
+  if (run.limitEvidence && run.status === 'failed') {
+    add('判定依据', run.limitEvidence === 'usage_message' ? '上游明确提示用量已达上限' : `上游用量错误码 ${run.limitEvidence}`);
+  }
   if (run.boostLimit != null) add('临时并发上限', run.boostLimit);
   add('总耗时', formatDuration(run.durationMs));
   add('Magpie 排队', run.queueMs == null ? '未报告' : formatDuration(run.queueMs));
@@ -1177,19 +1187,18 @@ function updateReviewAccess() {
 function renderReview() {
   const run = view.selectedRun;
   if (!run) return;
-  $('#review-title').textContent = run.failureKind === 'rate_limit' ? '账号限额' : run.status === 'done' ? '鹈鹕测试结果' : (run.status === 'failed' ? '测试失败' : '测试结果');
+  $('#review-title').textContent = run.failureKind ? statusName(run) : run.status === 'failed' ? '测试失败' : '鹈鹕测试结果';
   $('#review-sub').textContent = run.id + ' · ' + formatTime(run.createdAt);
   renderReviewMetaSection();
   const limited = run.failureKind === 'rate_limit';
   setInline($('#review-status'), limited
-    ? (run.source === 'recovery'
-      ? '自动恢复复测仍触发限额，没有可评分的回答；已按新的重置时间重新等待，不会连续重试。'
-      : '账号触发限额，本次没有可评分的回答。复测成功后清除限额标记。')
+    ? (run.status === 'cancelled' ? '因已有用量限制标记跳过，未发出请求。'
+      : '上游提示达到用量上限，本次没有可评分的回答。仅凭该响应无法确定是模型限制、5 小时额度还是周额度。')
     : run.status === 'done'
       ? (run.reviewSource === 'timing' && run.reviewScore === 0
         ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
         : '已按耗时门限自动评分；可修改分数和备注后保存，人工重新应用。')
-      : run.status === 'failed' ? '测试失败：' + (run.error || '未知错误') + '。失败不改变任何账号评分或状态。'
+      : run.status === 'failed' ? (run.error || '测试失败') + '。本次不计分。'
       : run.status === 'cancelled' ? '测试已取消，不改变任何账号评分或状态。' : '测试尚未完成。',
     run.status === 'failed' && !limited ? 'error' : '');
 
@@ -1205,7 +1214,7 @@ function renderReview() {
     noPreview.hidden = false;
     noPreview.textContent = run.status === 'done' ? '回答中没有提取到完整的 HTML 代码块；请查看原始回答并人工评分。' : '没有可预览的 HTML。';
   }
-  $('#review-raw').textContent = run.failureKind === 'rate_limit' ? '（账号触发限额，没有返回回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
+  $('#review-raw').textContent = run.failureKind === 'rate_limit' ? '（本次没有回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
 
   const form = $('#score-form');
   form.hidden = run.status !== 'done';

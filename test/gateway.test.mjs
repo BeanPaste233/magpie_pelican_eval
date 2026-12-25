@@ -93,19 +93,38 @@ test('rate-limited responses become a compact marker across HTTP, JSON, SSE and 
   const cases = [
     new Response(JSON.stringify({ error: { message: 'Usage limit reached ' + raw, type: 'rate_limit_exceeded', code: 'usage_limit_reached', retry_after: 30 } }), { status: 429, headers: { ...jsonHeaders, 'retry-after': '45' } }),
     new Response(JSON.stringify({ error: { message: 'Weekly quota exhausted ' + raw, code: 'quota_exceeded' } }), { status: 403, headers: jsonHeaders }),
-    new Response(JSON.stringify({ error: { message: 'Too many requests ' + raw, type: 'rate_limit_error' } }), { status: 200, headers: jsonHeaders }),
+    new Response(JSON.stringify({ error: { message: 'You have hit your usage limit ' + raw, type: 'rate_limit_error' } }), { status: 200, headers: jsonHeaders }),
     new Response('data: ' + JSON.stringify({ error: { message: 'usage limit ' + raw, code: 'usage_limit_reached' } }) + '\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
-    new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ error: { message: 'Chinese 限额 ' + raw, code: 'quota_exceeded' }, type: 'error' }), finish_reason: 'stop' } }] }), { status: 200, headers: jsonHeaders }),
+    new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ error: { message: '本周额度已用尽 ' + raw, code: 'quota_exceeded' }, type: 'error' }), finish_reason: 'stop' } }] }), { status: 200, headers: jsonHeaders }),
   ];
   for (const response of cases) {
     const error = await failure(response);
+    if (response === cases[0]) assert.equal(error.retryAfterMs, 45000);
     assert.equal(error.rateLimited, true);
     assert.equal(error.message, '账号触发限额，本次未完成测试');
     assert.equal(error.message.includes(raw), false);
     assert.equal(error.message.includes('{'), false);
   }
-  const withRetry = await failure(cases[0]);
-  assert.equal(withRetry.retryAfterMs, 45000);
+});
+
+test('gateway traffic controls and incidental quota text cannot park an account', async () => {
+  for (const [status, error, kind] of [
+    [429, {}, 'throttled'],
+    [429, { code: 'quota_exceeded', message: 'Tokens per minute quota exceeded' }, 'throttled'],
+    [429, { code: 'account_sessions' }, 'busy'],
+    [429, { message: '2 requests at once is its limit, and its queue is full (3 waiting); try again shortly' }, 'busy'],
+    [429, { message: 'usage limit reached: 30 requests per minute' }, 'throttled'],
+    [503, { message: 'Model at capacity. Try again later' }, 'busy'],
+    [503, { message: '容量不足，请稍后重试' }, 'busy'],
+    [502, { message: 'Please try again later', debug: { type: 'usage_limit_reached' } }, null],
+    [400, { message: 'context length limit exceeded' }, null],
+    [403, { message: '没有权限读取配额' }, null],
+    [200, { message: 'Too many requests', type: 'rate_limit_error' }, 'throttled'],
+  ]) {
+    const fetchImpl = async () => Response.json({ error }, { status, headers: { 'retry-after': '60' } });
+    await assert.rejects(requestPelican({ baseUrl: 'http://magpie.test', pin: 'codex/a', modelId: 'm', prompt: 'p', fetchImpl }),
+      e => e instanceof GatewayError && !e.rateLimited && e.kind === kind && !e.evidence && e.status === status, JSON.stringify(error));
+  }
 });
 
 test('other upstream JSON errors keep only their message and status, not the raw envelope', async () => {
@@ -126,7 +145,7 @@ test('provider reset timestamps take priority over coarse retry hints', async ()
     (error) => error instanceof GatewayError && error.rateLimited && error.resetAt === resetAt && error.retryAfterMs > 110000 && error.retryAfterMs <= 122000,
   );
   const secondsReset = Math.ceil((Date.now() + 60000) / 1000);
-  const fetchSeconds = async () => new Response(JSON.stringify({ error: { message: 'quota exceeded', resetAt: secondsReset } }), { status: 429, headers: { 'content-type': 'application/json' } });
+  const fetchSeconds = async () => new Response(JSON.stringify({ error: { message: 'weekly quota exceeded', resetAt: secondsReset } }), { status: 429, headers: { 'content-type': 'application/json' } });
   await assert.rejects(
     requestPelican({ baseUrl: 'http://magpie.test', pin: 'codex/a', modelId: 'm', prompt: 'p', fetchImpl: fetchSeconds }),
     (error) => error instanceof GatewayError && error.resetAt === secondsReset * 1000,
