@@ -90,6 +90,7 @@ function scoreDuration(run) {
   return run.scoreDurationMs ?? run.durationMs;
 }
 function resultDuration(run) {
+  if (isKeywordRun(run)) return run.durationMs == null ? '' : '总耗时 ' + formatDuration(run.durationMs);
   const ms = scoreDuration(run);
   if (ms == null) return '';
   return (run.queueMs > 0 && run.scoreDurationMs != null ? '净耗时 ' : '') + formatDuration(ms);
@@ -213,6 +214,25 @@ function buildSelect(select, items, selectedValue, disabled) {
   select.disabled = Boolean(disabled);
 }
 
+const pelicanPrompt = { id: 'pelican-original-v1', label: '鹈鹕耗时', expected: null };
+
+function testPrompts() {
+  return view.data?.testPrompts?.length ? view.data.testPrompts : [pelicanPrompt];
+}
+
+function testPrompt(id) {
+  return testPrompts().find((prompt) => prompt.id === id) || pelicanPrompt;
+}
+
+function isKeywordRun(run) {
+  return run.reviewSource === 'keyword' || testPrompt(run.promptId).expected !== null;
+}
+
+function promptRule(prompt) {
+  return prompt.expected === null ? '耗时在合格范围内（含边界）自动评 60 分，按评分阈值判定调度。超出范围评 0 分并标记降智。'
+    : `回复包含「${prompt.expected}」（区分大小写和空格）即评 60 分、可调度，否则评 0 分、降智。`;
+}
+
 // Configuration comes first. Keep provider-qualified model IDs distinct even
 // when two providers use the same display name.
 function collectModels() {
@@ -294,7 +314,7 @@ function renderSchedule() {
   const summary = $('#schedule-summary');
   if (!schedule.targets.length || !schedule.modelId) {
     summary.textContent = schedule.enabled ? '当前没有可用周期目标。可在设置中选择账号。'
-      : '尚未保存周期配置。选择周期目标，启用后按保存的模型和次数运行。';
+      : '尚未保存周期配置。选择周期目标，启用后按保存的测试方式、模型和次数运行。';
   } else {
     const targets = new Set(schedule.targets);
     const names = view.data.accounts.filter(a => targets.has(a.pin)).map(a => a.label || a.pin);
@@ -303,7 +323,7 @@ function renderSchedule() {
       const found = account.models.find((m) => m.id === schedule.modelId);
       if (found?.name) { modelName = found.name; break; }
     }
-    summary.textContent = `已保存配置：每 ${formatInterval(schedule.intervalMinutes)} · ${names.length} 个账号（${names.join('、')}） · ${modelName} / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
+    summary.textContent = `已保存配置：每 ${formatInterval(schedule.intervalMinutes)} · ${names.length} 个账号（${names.join('、')}） · ${testPrompt(schedule.promptId).label} · ${modelName} / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
   }
   const notes = [];
   if (schedule.lastRunAt) notes.push(`上次触发 ${formatTime(schedule.lastRunAt)}`);
@@ -327,8 +347,8 @@ const switches = {
 const unitFactors = { minutes: 1, hours: 60, days: 1440 };
 
 function manualSettings() {
-  const { modelId, effort, count } = view.data;
-  return { modelId: modelId || collectModels().keys().next().value || '', effort, count };
+  const { modelId, effort, count, promptId } = view.data;
+  return { modelId: modelId || collectModels().keys().next().value || '', effort, count, promptId: promptId || pelicanPrompt.id };
 }
 
 function mismatch(account, settings) {
@@ -342,6 +362,16 @@ const pickers = [
   ['#schedule-model', '#schedule-effort'],
   ['#recovery-model', '#recovery-effort'],
 ];
+
+const promptPickers = [
+  ['#prompt-select', '#prompt-rule'],
+  ['#schedule-prompt', '#schedule-prompt-rule'],
+];
+
+function renderPromptRule([select, help]) {
+  const prompt = testPrompt($(select).value);
+  $(help).textContent = prompt.expected === null ? '' : promptRule(prompt);
+}
 
 function fillEffort([model, effort], selected) {
   const id = $(model).value;
@@ -399,12 +429,14 @@ function syncCapacityControls() {
 
 function readConfig() {
   const config = selectedModel(pickers[0]);
+  config.promptId = $('#prompt-select').value;
   for (const [key, id] of Object.entries(numberFields)) config[key] = $(id).valueAsNumber;
   for (const [key, id] of Object.entries(switches)) config[key] = $(id).checked;
   if (!config.capacityProtection) config.reservePercent = view.data.reservePercent;
   config.recovery = { enabled: $('#recovery-enabled').checked, ...selectedModel(pickers[2]) };
   config.schedule = {
     enabled: $('#schedule-enabled').checked, ...selectedModel(pickers[1]), count: $('#schedule-count').valueAsNumber,
+    promptId: $('#schedule-prompt').value,
     intervalMinutes: $('#schedule-interval').valueAsNumber * unitFactors[$('#schedule-unit').value], targets: targetPins(),
   };
   return config;
@@ -449,7 +481,7 @@ function syncConfig(force = false) {
   const { schedule, recovery } = data;
   const models = collectModels();
   const settings = [manualSettings(), schedule, recovery];
-  const sig = JSON.stringify([settings.map((s) => [s.modelId, s.effort, s.count, s.enabled]),
+  const sig = JSON.stringify([settings.map((s) => [s.modelId, s.effort, s.count, s.enabled, s.promptId]), testPrompts(),
     schedule.targets, schedule.intervalMinutes, data.adminSource, data.adminConfigured,
     ...Object.keys({ ...numberFields, ...switches }).map((key) => data[key]),
     data.accounts.map((a) => [a.pin, a.label, a.models])]);
@@ -466,6 +498,11 @@ function syncConfig(force = false) {
   $('#recovery-enabled').checked = recovery.enabled;
   $('#schedule-count').value = schedule.count || 1;
   syncScheduleControls(schedule);
+  const prompts = testPrompts().map(({ id, label }) => ({ value: id, label }));
+  promptPickers.forEach((picker, i) => {
+    buildSelect($(picker[0]), prompts, settings[i].promptId || pelicanPrompt.id);
+    renderPromptRule(picker);
+  });
   pickers.forEach((picker, i) => {
     const { modelId, effort } = settings[i];
     const items = [...models.keys()].map((id) => ({ value: id, label: modelLabel(id, models) }));
@@ -486,15 +523,15 @@ function renderConfig() {
   setText($('#admin-badge'), d.adminConfigured ? '管理密钥已配置' : '未配置密钥', 'pill ' + (d.adminConfigured ? 'ok' : 'warn'));
   setInline($('#admin-status'), !d.adminConfigured ? '仅评分，不联动账号开关' : d.adminSource === 'env' ? '来自环境变量' : '保存在本机');
   const parts = [
-    `${m.modelId || '暂无模型'} · ${m.effort || '默认'} × ${m.count}`, `并发 ${d.concurrency}`,
-    `阈值 ${d.threshold} 分 · ${d.minSeconds}–${d.maxSeconds} 秒`,
+    `${testPrompt(m.promptId).label} · ${m.modelId || '暂无模型'} · ${m.effort || '默认'} × ${m.count}`, `并发 ${d.concurrency}`,
+    `评分阈值 ${d.threshold} 分 · 鹈鹕耗时 ${d.minSeconds}–${d.maxSeconds} 秒`,
     !d.rolling ? '滚动已关' : d.capacityProtection ? `滚动 · 保留 ${d.reservePercent}%` : '滚动 · 容量保护已关',
     !d.boostConcurrency ? '临时加额已关' : !d.rolling ? '临时加额待启用滚动轮测'
       : !d.adminConfigured ? '临时加额待配置管理密钥' : '满载时临时并发 +1',
     d.cooldownEnabled ? `冷却 ${formatInterval(d.firstRetryMinutes)} / ${formatInterval(d.secondRetryMinutes)}` : '短冷却已关',
     `连续 ${d.streakLimit} 次停调 ${d.suspensionDays} 天`,
     d.recovery.enabled ? '限额恢复复测' : '限额复测已关',
-    d.schedule.enabled ? `周期 ${formatInterval(d.schedule.intervalMinutes)} · ${d.schedule.targets.length} 个账号` : '周期未启用',
+    d.schedule.enabled ? `周期 ${testPrompt(d.schedule.promptId).label} · ${formatInterval(d.schedule.intervalMinutes)} · ${d.schedule.targets.length} 个账号` : '周期未启用',
   ];
   $('#config-summary').replaceChildren(...parts.map((part) => node('span', '', part)));
   renderSchedule();
@@ -538,7 +575,7 @@ async function saveConfig() {
   }
   if (patch.threshold !== undefined && patch.threshold !== view.data.threshold && button.dataset.armed !== '1') {
     arm(button, '确认应用');
-    setInline(feedback, '将按新阈值重算评分并同步账号开关。请在 5 秒内确认。');
+    setInline(feedback, '将按新阈值重新判定鹈鹕耗时评分和人工评分的调度状态。请在 5 秒内确认。');
     return;
   }
   resetArmed(button);
@@ -580,6 +617,7 @@ function bindConfig() {
   for (const picker of pickers) {
     $(picker[0]).addEventListener('change', () => fillEffort(picker));
   }
+  for (const picker of promptPickers) $(picker[0]).addEventListener('change', () => renderPromptRule(picker));
   $('#schedule-unit').addEventListener('change', (event) => {
     const input = $('#schedule-interval');
     const minutes = input.valueAsNumber * unitFactors[view.scheduleUnit];
@@ -616,7 +654,8 @@ const busy = (r) => r.status === 'queued' || r.status === 'running';
 const gateHeld = (a) => a.testingOff || a.boostLimit != null;
 const restorable = (a) => a.gate?.ownedOff && !gateHeld(a);
 const scored = (r) => r.status === 'done' && Number.isFinite(r.reviewScore);
-const passed = (r) => scored(r) && (r.reviewState ? r.reviewState === 'schedulable' : r.reviewScore >= view.data.threshold);
+const passed = (r) => scored(r) && (r.reviewState ? r.reviewState === 'schedulable'
+  : r.reviewSource === 'keyword' ? r.reviewScore === 60 : r.reviewScore >= view.data.threshold);
 const sourceLabel = (r) => ({ schedule: '周期', recovery: '限额自动复测', cooldown: '降智复测' }[r.source] || '手动');
 
 function makeButton(text, cls, click) {
@@ -778,7 +817,7 @@ function updateStartButton() {
   const total = selected * view.data.count;
   const hint = selected ? `已选 ${selected} 个账号${off ? `（含 ${off} 个已关闭）` : ''}，共 ${total} 次测试`
     : matched.length ? `${matched.length} 个账号匹配当前配置` : '当前列表没有匹配的账号';
-  $('#run-hint').textContent = `${hint}。按已保存设置执行，会消耗真实额度。`;
+  $('#run-hint').textContent = `${hint}。按已保存的「${testPrompt(view.data.promptId).label}」方式执行，会消耗真实额度。`;
 }
 
 function filterCards() {
@@ -855,6 +894,17 @@ function timingAssessment(run) {
   return { tone: 'ok', label: '耗时合格', reason: `耗时 ${actual}，在合格范围 ${min}–${max} 秒内；默认评 60 分。` };
 }
 
+function runAssessment(run) {
+  if (!isKeywordRun(run)) return timingAssessment(run);
+  if (run.status !== 'done') return null;
+  if (run.reviewSource === 'keyword') {
+    return passed(run)
+      ? { tone: 'ok', label: '关键词命中 · 可调度', reason: run.reviewReason }
+      : { tone: 'bad', label: '关键词未命中 · 降智', reason: run.reviewReason };
+  }
+  return run.reviewedAt ? { tone: 'neutral', label: '已人工复评', reason: run.reviewReason } : null;
+}
+
 function formatElapsed(ms) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
@@ -911,11 +961,11 @@ function actionButton(run) {
   return btn;
 }
 
-function timingBadge(run) {
-  const timing = timingAssessment(run);
-  if (!timing) return null;
-  const badge = node('span', 'pill ' + timing.tone, timing.label);
-  badge.title = timing.reason;
+function assessmentBadge(run) {
+  const assessment = runAssessment(run);
+  if (!assessment) return null;
+  const badge = node('span', 'pill ' + assessment.tone, assessment.label);
+  if (assessment.reason) badge.title = assessment.reason;
   return badge;
 }
 
@@ -930,12 +980,14 @@ function buildHistoryRow(run) {
   const row = node('div', 'history-run');
   row.dataset.runId = run.id;
   const info = node('div', 'history-info');
+  const prompt = testPrompt(run.promptId);
   const head = node('div', 'history-headline');
+  const method = node('span', 'pill neutral', prompt.label);
+  method.title = promptRule(prompt);
   head.append(node('span', 'history-time', formatTime(run.createdAt)),
-    node('span', 'pill ' + statusTone(run), statusName(run)));
-  head.append(node('span', 'pill neutral', sourceLabel(run)));
-  const timing = timingBadge(run);
-  if (timing) head.append(timing);
+    node('span', 'pill ' + statusTone(run), statusName(run)), node('span', 'pill neutral', sourceLabel(run)), method);
+  const assessment = assessmentBadge(run);
+  if (assessment) head.append(assessment);
   info.append(head);
   const detail = node('div', 'history-detail');
   detail.append(node('strong', '', run.modelName || run.model), node('span', 'level', run.effort || '默认'));
@@ -965,7 +1017,7 @@ function buildTrend(records) {
     const tone = !run ? 'blank' : scored(run) ? passed(run) ? 'ok' : 'bad' : run.failureKind === 'rate_limit' ? 'warn' : 'skip';
     const mark = run ? makeButton({ ok: '✓', bad: '×', warn: '!', skip: '–' }[tone], tone, () => loadRun(run.id)) : node('span', tone);
     if (run) {
-      mark.title = [formatTime(run.createdAt), statusName(run), resultDuration(run)].filter(Boolean).join(' · ');
+      mark.title = [formatTime(run.createdAt), testPrompt(run.promptId).label, statusName(run), resultDuration(run)].filter(Boolean).join(' · ');
       mark.setAttribute('aria-label', '查看记录 ' + mark.title);
     }
     track.append(mark);
@@ -1054,15 +1106,19 @@ function buildCard(row) {
   const outcome = node('div', 'outcome');
   const latest = records.find((r) => !busy(r));
   const topLine = node('div', 'heading');
-  const title = latest ? timingAssessment(latest)?.label || statusName(latest) : account.score != null ? '上次评分' : '暂无成绩';
+  const assessment = latest && runAssessment(latest);
+  const title = latest ? assessment?.label || statusName(latest) : account.score != null ? '上次评分' : '暂无成绩';
   const display = latest && scored(latest) ? latest.reviewScore : account.score;
   topLine.append(node('strong', '', title));
   if (display != null) topLine.append(node('strong', 'score', `${latest && !scored(latest) ? '上次 ' : ''}${display} 分`));
   outcome.append(topLine);
   if (latest) {
-    const parts = [sourceLabel(latest), latest.modelName || latest.model, latest.effort || '默认',
+    const prompt = testPrompt(latest.promptId);
+    const parts = [sourceLabel(latest), prompt.label, latest.modelName || latest.model, latest.effort || '默认',
       resultDuration(latest), formatTime(latest.finishedAt || latest.createdAt)];
-    outcome.append(node('p', 'help', parts.filter(Boolean).join(' · ')));
+    const detail = node('p', 'help', parts.filter(Boolean).join(' · '));
+    detail.title = [promptRule(prompt), latest.reviewSource === 'keyword' && assessment?.reason].filter(Boolean).join(' ');
+    outcome.append(detail);
     if (latest.error && latest.failureKind !== 'rate_limit') outcome.append(node('p', 'help error-text', latest.error));
   }
   if (account.stateReason === 'restore' || account.stateReason === 'override') {
@@ -1071,7 +1127,7 @@ function buildCard(row) {
   if (latest && scored(latest) && account.scoreContext?.runId && account.scoreContext.runId !== latest.id) {
     outcome.append(node('p', 'help', `当前调度评分 ${account.score} 分 · 取自历史复评`));
   }
-  if (account.note && account.scoreContext?.source !== 'timing') {
+  if (account.note && !['timing', 'keyword'].includes(account.scoreContext?.source)) {
     outcome.append(node('p', 'help note', '备注 ' + account.note));
   }
   wrap.append(outcome, buildTrend(records));
@@ -1079,7 +1135,7 @@ function buildCard(row) {
   if (running || queued.length) {
     const active = node('div', 'task');
     const task = running || queued[0];
-    const text = `${sourceLabel(task)}${running ? '测试中' : '排队中'}${queued.length ? ` · ${queued.length} 项待执行` : ''}`;
+    const text = `${sourceLabel(task)}${running ? '测试中' : '排队中'} · ${testPrompt(task.promptId).label}${queued.length ? ` · ${queued.length} 项待执行` : ''}`;
     active.append(node('strong', '', text), actionButton(task));
     if (running) active.append(runProgressLine(running));
     wrap.append(active);
@@ -1099,7 +1155,7 @@ function buildCard(row) {
   if (latest) actions.append(actionButton(latest));
   const retest = makeButton('单账号复测', 'btn small', (btn) => startRun([pin], btn));
   retest.disabled = Boolean(reason || running || queued.length);
-  retest.title = reason || '按已保存的模型、思考等级和次数单独测试，会消耗额度';
+  retest.title = reason || '按已保存的测试方式、模型、思考等级和次数单独测试，会消耗额度';
   actions.append(retest);
   foot.append(actions);
   wrap.append(foot);
@@ -1120,7 +1176,7 @@ function renderAccounts() {
   for (const row of view.rows) {
     const cached = previous.get(row.pin);
     row.signature = JSON.stringify([row.account, row.records, row.reason, row.state, view.data.adminConfigured,
-      view.data.minSeconds, view.data.maxSeconds, view.data.threshold, view.data.streakLimit]);
+      view.data.minSeconds, view.data.maxSeconds, view.data.threshold, view.data.streakLimit, testPrompts()]);
     if (cached?.signature === row.signature) row.card = cached.card;
     else buildCard(row);
   }
@@ -1145,6 +1201,7 @@ async function cancelRun(id, button) {
 function renderReviewMetaSection() {
   const run = view.selectedRun;
   if (!run) return;
+  const prompt = testPrompt(run.promptId);
   const meta = $('#review-meta');
   meta.replaceChildren();
   const add = (key, value) => {
@@ -1157,6 +1214,8 @@ function renderReviewMetaSection() {
   add('服务商', run.provider);
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
+  add('题面', `${prompt.label}（${run.promptId || prompt.id}）`);
+  add('自动评分规则', promptRule(prompt));
   add('状态', statusName(run));
   if (run.failureStatus) add('网关响应', `HTTP ${run.failureStatus}`);
   if (run.limitEvidence && run.status === 'failed') {
@@ -1164,13 +1223,17 @@ function renderReviewMetaSection() {
   }
   if (run.boostLimit != null) add('临时并发上限', run.boostLimit);
   add('总耗时', formatDuration(run.durationMs));
-  add('Magpie 排队', run.queueMs == null ? '未报告' : formatDuration(run.queueMs));
-  add('评分耗时', formatDuration(scoreDuration(run)) + (run.queueMs == null && run.durationMs != null ? '（按总耗时）' : ''));
-  const timing = timingAssessment(run);
-  add('耗时判定', timing ? timing.reason : '—');
+  const assessment = runAssessment(run);
+  if (isKeywordRun(run)) {
+    if (assessment) add(run.reviewSource === 'keyword' ? '关键词判定' : '人工评分',
+      [assessment.label, assessment.reason].filter(Boolean).join(' · '));
+  } else {
+    add('Magpie 排队', run.queueMs == null ? '未报告' : formatDuration(run.queueMs));
+    add('评分耗时', formatDuration(scoreDuration(run)) + (run.queueMs == null && run.durationMs != null ? '（按总耗时）' : ''));
+    add('耗时判定', assessment?.reason);
+  }
   add('用量', usageText(run.usage));
   add('完成原因', run.finishReason || '—');
-  add('题面', run.promptId);
   if (run.responseProvider || run.responseModel) add('实际响应', [run.responseProvider, run.responseModel].filter(Boolean).join(' / '));
   if (run.error && run.failureKind !== 'rate_limit') add('错误', run.error);
 }
@@ -1184,34 +1247,52 @@ function updateReviewAccess() {
     ? '临时并发上限尚未恢复，恢复后可保存评分。' : '该账号正在测试，结束后可保存评分。');
 }
 
+function renderReviewStatus(run) {
+  const limited = run.failureKind === 'rate_limit';
+  let message;
+  if (limited) {
+    message = run.status === 'cancelled' ? '因已有用量限制标记跳过，未发出请求。'
+      : '上游提示达到用量上限，本次没有可评分的回答。仅凭该响应无法确定是模型限制、5 小时额度还是周额度。';
+  } else if (run.status === 'done') {
+    if (run.reviewSource === 'manual') {
+      message = '已人工复评。可修改分数和备注后再次保存。';
+    } else if (isKeywordRun(run)) {
+      const label = runAssessment(run)?.label || '等待关键词评分';
+      message = `${label}。可修改分数和备注后保存，人工重新应用。`;
+    } else {
+      message = run.reviewSource === 'timing' && run.reviewScore === 0
+        ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
+        : '已按耗时门限自动评分；可修改分数和备注后保存，人工重新应用。';
+    }
+  } else if (run.status === 'failed') {
+    message = (run.error || '测试失败') + '。本次不计分。';
+  } else {
+    message = run.status === 'cancelled' ? '测试已取消，不改变任何账号评分或状态。' : '测试尚未完成。';
+  }
+  setInline($('#review-status'), message, run.status === 'failed' && !limited ? 'error' : '');
+}
+
 function renderReview() {
   const run = view.selectedRun;
   if (!run) return;
-  $('#review-title').textContent = run.failureKind ? statusName(run) : run.status === 'failed' ? '测试失败' : '鹈鹕测试结果';
+  const prompt = testPrompt(run.promptId);
+  const keyword = isKeywordRun(run);
+  const title = keyword ? `${prompt.label}测试结果` : '鹈鹕测试结果';
+  $('#review-title').textContent = run.failureKind ? statusName(run) : run.status === 'failed' ? '测试失败' : title;
   $('#review-sub').textContent = run.id + ' · ' + formatTime(run.createdAt);
   renderReviewMetaSection();
-  const limited = run.failureKind === 'rate_limit';
-  setInline($('#review-status'), limited
-    ? (run.status === 'cancelled' ? '因已有用量限制标记跳过，未发出请求。'
-      : '上游提示达到用量上限，本次没有可评分的回答。仅凭该响应无法确定是模型限制、5 小时额度还是周额度。')
-    : run.status === 'done'
-      ? (run.reviewSource === 'timing' && run.reviewScore === 0
-        ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
-        : '已按耗时门限自动评分；可修改分数和备注后保存，人工重新应用。')
-      : run.status === 'failed' ? (run.error || '测试失败') + '。本次不计分。'
-      : run.status === 'cancelled' ? '测试已取消，不改变任何账号评分或状态。' : '测试尚未完成。',
-    run.status === 'failed' && !limited ? 'error' : '');
+  renderReviewStatus(run);
 
   const frame = $('#review-preview');
   const noPreview = $('#review-no-preview');
-  if (run.previewDocument) {
-    frame.hidden = false;
-    frame.srcdoc = run.previewDocument;
-    noPreview.hidden = true;
-  } else {
-    frame.hidden = true;
-    frame.srcdoc = '';
-    noPreview.hidden = false;
+  $('#review-visual').hidden = keyword;
+  $('#review-answer').open = keyword;
+  const showPreview = !keyword && Boolean(run.previewDocument);
+  frame.hidden = !showPreview;
+  if (showPreview) frame.srcdoc = run.previewDocument;
+  else frame.removeAttribute('srcdoc');
+  noPreview.hidden = keyword || showPreview;
+  if (!noPreview.hidden) {
     noPreview.textContent = run.status === 'done' ? '回答中没有提取到完整的 HTML 代码块；请查看原始回答并人工评分。' : '没有可预览的 HTML。';
   }
   $('#review-raw').textContent = run.failureKind === 'rate_limit' ? '（本次没有回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
@@ -1227,7 +1308,7 @@ function renderReview() {
     $('#score-number').value = String(initial);
     $('#state-override').value = run.reviewOverride || '';
     const account = view.data ? view.data.accounts.find((a) => a.pin === run.accountPin) : null;
-    $('#score-note').value = run.reviewReason ?? (account?.scoreContext?.runId === run.id ? account.note : '');
+    $('#score-note').value = run.reviewSource === 'keyword' ? '' : (run.reviewReason ?? (account?.scoreContext?.runId === run.id ? account.note : ''));
   }
 }
 
@@ -1255,7 +1336,7 @@ function clearReview() {
   blank.hidden = true;
   frame.replaceWith(blank);
   $('#review-raw').textContent = '';
-  $('#review-panel details').open = false;
+  $('#review-answer').open = false;
   view.selectedRunId = null;
   view.selectedRun = null;
 }
@@ -1328,6 +1409,7 @@ async function submitScore() {
     if (view.selectedRunId !== body.runId) return;
     view.selectedRun = updated;
     renderReviewMetaSection();
+    renderReviewStatus(updated);
     let message = '评分已保存。';
     if (result.apply && result.apply.action === 'off') message += ' 官方账号已关闭，退出调度。';
     else if (result.apply && result.apply.action === 'on') message += ' 官方账号已恢复 On，可重新参与调度。';

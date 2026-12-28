@@ -35,13 +35,15 @@
     <div id="config-summary" class="summary"></div>
     <div id="config-fields" role="group" aria-label="测试与调度设置" hidden>
       <section class="setting wide">
-        <h3>常规测试与评分</h3>
-        <div class="config-grid">
+        <h3>手动测试与评分</h3>
+        <div class="config-grid manual-grid">
           <label class="field"><span>模型</span><select id="model-select" disabled><option value="">读取模型中…</option></select></label>
+          <label class="field"><span>测试方式</span><select id="prompt-select" aria-describedby="prompt-rule" disabled></select></label>
           <label class="field"><span>思考等级</span><select id="effort-select" disabled><option value="">默认</option></select></label>
           <label class="field"><span>每账号次数</span><input id="run-count" type="number" min="1" max="10" step="1" inputmode="numeric" required></label>
           <label class="field"><span>并发数</span><input id="concurrency-input" type="number" min="1" max="10" step="1" inputmode="numeric" required></label>
         </div>
+        <p id="prompt-rule" class="help"></p>
         <div class="config-grid timing-grid">
           <div class="field"><label for="threshold-input">评分阈值</label><div class="threshold-controls">
             <input id="threshold-range" type="range" min="0" max="100" step="1" value="60" aria-label="调整评分阈值">
@@ -50,7 +52,7 @@
           <label class="field"><span>最短合格时间（秒）</span><input id="min-seconds" type="number" min="0" max="86400" step="1" inputmode="numeric" required></label>
           <label class="field"><span>最长合格时间（秒）</span><input id="max-seconds" type="number" min="1" max="86400" step="1" inputmode="numeric" required></label>
         </div>
-        <p class="help">评分时自动扣除 Magpie 报告的排队时间，未报告时按总耗时计算。耗时在范围内（含边界）默认评 60 分，超出范围评 0 分并标记降智。时间门限只影响之后完成的测试。有管理密钥时，低于评分阈值会尝试停止调度，手动覆盖或恢复的账号除外。</p>
+        <p class="help">鹈鹕测试自动扣除 Magpie 报告的排队时间，未报告时按总耗时计算。耗时在范围内（含边界）默认评 60 分，超出范围评 0 分并标记降智。时间门限只影响之后完成的鹈鹕测试。评分阈值用于鹈鹕测试和按阈值换算的人工复评。</p>
       </section>
       <section id="admin-fields" class="setting">
         <h3>管理密钥</h3>
@@ -85,7 +87,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
           <label class="field"><span>连续降智次数上限</span><input id="streak-limit" type="number" min="1" max="30" step="1" inputmode="numeric" required></label>
           <label class="field"><span>长期停调（天）</span><input id="suspension-days" type="number" min="1" max="365" step="1" inputmode="numeric" required></label>
         </div>
-        <p class="help">短冷却期间可手动提前测试。达到上限后长期停调，到期必须复测通过才能恢复。关闭短间隔或限额复测不影响到期复测。</p>
+        <p class="help">自动复测沿用上次评分的题目。短冷却期间可手动提前测试。达到上限后长期停调，到期必须复测通过才能恢复。关闭短间隔或限额复测不影响到期复测。</p>
       </section>
       <section class="setting">
         <div class="section-head"><div class="heading"><h3>限额恢复复测</h3><span id="recovery-status" class="pill"></span></div><label class="check-line"><input type="checkbox" id="recovery-enabled">自动复测</label></div>
@@ -93,7 +95,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
           <label class="field"><span>复测模型</span><select id="recovery-model"></select></label>
           <label class="field"><span>思考等级</span><select id="recovery-effort"></select></label>
         </div>
-        <p class="help">仅在上游明确提示用量受限时复测。优先采用重置或重试时间，未提供时约 15 分钟后检查。普通 429、排队和并发限制不触发限额复测。</p>
+        <p class="help">仅在上游明确提示用量受限时复测，沿用触发限额的题目。优先采用重置或重试时间，未提供时约 15 分钟后检查。普通 429、排队和并发限制不触发限额复测。</p>
         <p id="recovery-summary" class="schedule-summary"></p>
         <p id="recovery-last" class="help"></p>
       </section>
@@ -101,10 +103,12 @@ magpie gateway-key admin &lt;id&gt; local</pre>
         <div class="section-head"><div class="heading"><h3>周期测试</h3><span id="schedule-status" class="pill"></span><span id="schedule-next" class="help"></span></div><label class="check-line"><input type="checkbox" id="schedule-enabled">启用周期测试</label></div>
         <div class="config-grid schedule-grid">
           <label class="field"><span>周期模型</span><select id="schedule-model"></select></label>
+          <label class="field"><span>测试方式</span><select id="schedule-prompt" aria-describedby="schedule-prompt-rule" disabled></select></label>
           <label class="field"><span>思考等级</span><select id="schedule-effort"></select></label>
           <label class="field"><span>每账号次数</span><input id="schedule-count" type="number" min="1" max="10" step="1" inputmode="numeric" required></label>
           <div class="field"><label for="schedule-interval">每隔</label><div class="interval-controls"><input id="schedule-interval" type="number" min="1" max="8760" step="1" value="12" required inputmode="numeric" title="测试周期支持 1 分钟至 365 天"><select id="schedule-unit" aria-label="周期单位"><option value="minutes">分钟</option><option value="hours" selected>小时</option><option value="days">天</option></select></div></div>
         </div>
+        <p id="schedule-prompt-rule" class="help"></p>
         <div class="section-head">
           <strong id="targets-count"></strong>
           <div class="heading"><button id="targets-import" type="button" class="btn small">导入手动勾选</button><button id="targets-all" type="button" class="btn small">全选匹配目标</button></div>
@@ -170,17 +174,19 @@ magpie gateway-key admin &lt;id&gt; local</pre>
 
 <dialog id="review-panel" aria-labelledby="review-title" hidden>
   <div class="section-head review-head">
-    <div><h2 id="review-title">鹈鹕测试结果</h2><p id="review-sub" class="help"></p></div>
+    <div><h2 id="review-title">测试结果</h2><p id="review-sub" class="help"></p></div>
     <button id="review-close" class="btn small" type="button" autofocus>关闭</button>
   </div>
   <div class="review-body">
     <div id="review-status" class="inline-status" role="status"></div>
     <div class="review-grid">
       <div class="preview-box">
-        <h3>渲染预览</h3>
-        <iframe id="review-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="鹈鹕输出预览" hidden></iframe>
-        <p id="review-no-preview" class="help" hidden>未提取到完整的 HTML，请查看原始回答。</p>
-        <details class="details">
+        <div id="review-visual" class="preview-box">
+          <h3>渲染预览</h3>
+          <iframe id="review-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="鹈鹕输出预览" hidden></iframe>
+          <p id="review-no-preview" class="help" hidden>未提取到完整的 HTML，请查看原始回答。</p>
+        </div>
+        <details id="review-answer" class="details">
           <summary>原始回答</summary>
           <pre id="review-raw" class="raw-text"></pre>
         </details>
@@ -205,7 +211,7 @@ magpie gateway-key admin &lt;id&gt; local</pre>
               </select>
             </label>
           </div>
-          <label class="field"><span>备注</span><textarea id="score-note" rows="2" maxlength="1000" placeholder="例如：构图完整，车轮和鸟嘴清楚"></textarea></label>
+          <label class="field"><span>备注</span><textarea id="score-note" rows="2" maxlength="1000" placeholder="填写人工评分依据"></textarea></label>
           <div class="action-line"><button id="score-save" class="btn primary" type="button">保存评分并应用</button><span id="score-feedback" class="inline-status" role="status"></span></div>
         </div>
       </div>

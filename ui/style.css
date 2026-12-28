@@ -104,9 +104,9 @@ input[type="checkbox"] { width: 15px; height: 15px; flex: none; }
 .setting { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
 .setting h3 { font-size: 14px; }
 .setting .help:empty { display: none; }
-.config-grid:not(.pairs) { grid-template-columns: minmax(0, 2.1fr) minmax(0, 1fr) repeat(2, minmax(100px, .8fr)); }
+.config-grid.manual-grid { grid-template-columns: minmax(0, 2.1fr) repeat(2, minmax(0, 1fr)) repeat(2, minmax(100px, .8fr)); }
 .config-grid.timing-grid { grid-template-columns: 2fr 1fr 1fr; }
-.config-grid.schedule-grid { grid-template-columns: 2fr 1fr .8fr minmax(170px, 1fr); }
+.config-grid.schedule-grid { grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)) minmax(0, .8fr) minmax(170px, 1fr); }
 .config-footer { display: flex; position: sticky; bottom: 0; z-index: 1; align-items: center; gap: 10px; justify-content: flex-end; padding: 10px 0; border-top: 1px solid var(--line); background: var(--card); }
 #config-feedback { margin-right: auto; }
 #schedule-targets { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; padding: 4px; max-height: 160px; overflow: auto; }
@@ -244,9 +244,8 @@ dialog::backdrop { background: rgba(16, 16, 24, .36); }
 @media (max-width: 760px) {
   .lanes, #config-fields, .review-grid { grid-template-columns: minmax(0, 1fr); }
   .lane + .lane { border-left: none; border-top: 1px solid var(--line); }
-  .config-grid:not(.pairs) { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-  .config-grid:not(.pairs) .field:first-child { grid-column: 1 / -1; }
-  .config-grid.timing-grid, .config-grid.schedule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .config-grid:not(.pairs) { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .config-grid.manual-grid .field:first-child, .config-grid.timing-grid .field:first-child { grid-column: 1 / -1; }
   .config-grid.schedule-grid .field:last-child { grid-column: 1 / -1; }
   #review-preview { height: 42vh; }
   .history-run { align-items: flex-start; gap: 8px; }

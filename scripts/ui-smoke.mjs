@@ -37,6 +37,39 @@ try {
   const h = await makeHarness(t);
   await h.call('/api/config', { rolling: false, concurrency: 1 });
   browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
+  // Choose different prompts for the manual and scheduled evaluation paths.
+  let keywordClock = Date.now();
+  const keyword = await makeHarness(t, { now: () => keywordClock, scheduleSweepMs: 86400000 });
+  await keyword.call('/api/config', { rolling: false });
+  keyword.fake.setChatHandler((call, res) => {
+    const question = call.body.messages[0].content;
+    const content = question === '叮咚鸡' ? '回答：大狗叫' : '回答：Ciallo～(∠・ω< )⌒★';
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  const keywordPage = await browser.newPage({ viewport: { width: 900, height: 900 } });
+  keywordPage.setDefaultTimeout(8000);
+  await keywordPage.goto(keyword.base);
+  await toggleSettings(keywordPage);
+  assert.equal(await keywordPage.inputValue('#prompt-select'), 'pelican-original-v1');
+  await keywordPage.selectOption('#prompt-select', 'dingdong-v1');
+  await keywordPage.selectOption('#schedule-prompt', 'ciallo-v1');
+  await saveSettings(keywordPage);
+  await keywordPage.reload();
+  await toggleSettings(keywordPage);
+  assert.equal(await keywordPage.inputValue('#prompt-select'), 'dingdong-v1');
+  assert.equal(await keywordPage.inputValue('#schedule-prompt'), 'ciallo-v1');
+  await toggleSettings(keywordPage);
+  await firstCard(keywordPage).getByRole('button', { name: '单账号复测' }).click();
+  await firstCard(keywordPage).locator('.outcome').filter({ hasText: '关键词命中' }).waitFor();
+  assert.equal(keyword.fake.chatCalls[0].body.messages[0].content, '叮咚鸡');
+  await review(keywordPage);
+  await keywordPage.locator('#review-raw').filter({ hasText: '大狗叫' }).waitFor();
+  assert.equal(await keywordPage.locator('#review-preview').isVisible(), false);
+  const keywordMeta = await reviewDetails(keywordPage);
+  assert.match(keywordMeta['题面'], /叮咚鸡/);
+  assert.match(keywordMeta['关键词判定'], /大狗叫/);
+  await keywordPage.close();
+
   const page = await browser.newPage({ viewport: { width: 1280, height: 890 } });
   page.setDefaultTimeout(8000);
   const errors = [];
