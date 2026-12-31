@@ -19,6 +19,7 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
     accounts: structuredClone(accounts || []),
     providers: [{ id: 'codex', maxConcurrency: 3, pluginConcurrency: 0, accountConcurrency: { 'a@example.com': 2 } }],
     concurrencyCalls: [],
+    quotaCalls: [], quotas: [],
     chatCalls: [],
     probeCalls: [],
     adminCalls: [],
@@ -76,6 +77,12 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
       if (req.method === 'GET' && url.pathname === '/v1/models') {
         const data = state.accounts.flatMap(a => a.models.map(m => ({ id: m.id, modalities: { input: state.inputs || ['text', 'audio'] } })));
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/magpie/quotas') {
+        state.quotaCalls.push({ url: req.url, authorization: req.headers.authorization });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: state.quotas }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/v1/responses') {

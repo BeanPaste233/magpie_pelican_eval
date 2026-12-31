@@ -34,7 +34,7 @@ const [pack] = JSON.parse(execFileSync(npm ? process.execPath : 'npm', npm ? [np
 const expected = [
   'LICENSE', 'README.md', 'package.json', 'index.mjs',
   'lib/admin.mjs', 'lib/boost.mjs', 'lib/gateway.mjs', 'lib/prompt.mjs', 'lib/rotation.mjs',
-  'lib/service.mjs', 'lib/store.mjs', 'lib/timing.mjs',
+  'lib/quotas.mjs', 'lib/service.mjs', 'lib/store.mjs', 'lib/timing.mjs',
   'assets/digits.wav', 'lib/joint.mjs', 'lib/probe.mjs',
   'lib/fingerprints.mjs', 'vendor/NOTICE.md', 'vendor/dubias/LICENSE',
   'vendor/dubias/bank.json', 'vendor/dubias/detector.bin', 'vendor/dubias/challenge-browser.js',

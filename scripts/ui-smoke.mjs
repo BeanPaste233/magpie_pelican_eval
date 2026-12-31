@@ -1287,7 +1287,7 @@ try {
     await openSettings(sub);
     await sub.fill('#run-count', '4');
     let down = true;
-    await sub.route('**/api/state', route => down ? route.abort() : route.continue());
+    await sub.route('**/api/state*', route => down ? route.abort() : route.continue());
     await closeSettings(sub);
     await sub.click('#refresh');
     await sub.locator('#connection').filter({ hasText: '正在自动重试' }).waitFor({ timeout: 8000 });
@@ -1340,6 +1340,13 @@ try {
     return { ...sample[index % 2], id, pin: `codex/${id}`, label: `Codex ${name}`, user: `${name.toLowerCase()}@example.com` };
   });
   const visual = await makeHarness(t, { accounts: examples, runTimeoutMs: 30000 });
+  const at = (minutes) => new Date(Date.now() + minutes * 60000).toISOString();
+  const five = remaining => ({ name: '5 hours', remaining, resetsAt: at(132) });
+  const week = remaining => ({ name: '7 days', remaining, resetsAt: at(4455) });
+  const windows = [[five(82), week(63.5)], [week(42)], [five(0), week(9)],
+    [{ ...five(100), notReadSince: at(-5) }, week(75)], [five(23), week(57)]];
+  visual.fake.state.quotas = windows.map((spans, i) => ({ provider: 'codex', kind: 'subscription', pin: examples[i].pin,
+    readAt: at(-4), windows: spans, ...(i === 4 && { readError: 'PRIVATE_PROVIDER_FAILURE' }) }));
   const preset = { modelId: 'codex/gpt-5.5', effort: 'high', count: 1 };
   await visual.call('/api/config', { ...preset, minSeconds: 0, maxSeconds: 30, reservePercent: 50 });
   const held = [];
@@ -1373,13 +1380,36 @@ try {
     assert.equal(await shot.locator('#normal-list .queued').count(), 1);
     assert.equal(await shot.locator('#exceptions').textContent(), '限额 1');
     assert.equal(await shot.locator('#batch-percent').textContent(), '50%');
+    const first = firstCard(shot).locator('.quota');
+    await first.locator('.quota-left').first().waitFor();
+    assert.deepEqual(await first.locator('.quota-left').allTextContents(), ['82%', '63.5%']);
+    assert.equal(await first.locator('.quota-bar').first().evaluate(el => el.style.width), '82%');
+    assert.equal(await first.locator('.quota-reset').count(), 2);
+    assert.match(await first.innerText(), /重置/);
+    assert.deepEqual(await shot.locator('#account-A02 .quota-label').allTextContents(), ['周额度']);
+    assert.equal(await shot.locator('#account-A03 .quota-left').first().innerText(), '0%');
+    assert.match(await shot.locator('#account-A04 .quota').innerText(), /已重置，待读取/);
+    assert.doesNotMatch(await shot.locator('#account-A04 .quota').innerText(), /100%/);
+    assert.match(await shot.locator('#account-A05 .quota').innerText(), /读取失败/);
+    assert.equal(await shot.locator('#account-A06 .quota').innerText(), '暂无额度数据');
+    assert.doesNotMatch(await shot.locator('body').innerText(), /PRIVATE_PROVIDER_FAILURE/);
     if (screenshots) await shot.screenshot({ path: output, fullPage: true });
+    if (theme === 'dark') {
+      windows[0][0].remaining = 6.2;
+      await shot.click('#refresh');
+      await first.locator('.quota-left').filter({ hasText: '6.2%' }).waitFor();
+      for (const width of [390, 320]) {
+        await shot.setViewportSize({ width, height: 810 });
+        assert.ok(await shot.locator('.quota').evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth)));
+        if (width === 390 && screenshots) await firstCard(shot).screenshot({ path: '.test-tmp/quota-mobile14.png' });
+      }
+    }
     await shot.close();
   }
   releaseDemo();
   await waitFor(async () => (await visual.getState()).runs.every((r) => r.status !== 'queued' && r.status !== 'running'));
 
-  console.log('UI smoke passed: key setup and removal, unified settings, rolling, capacity, temporary concurrency boost and restore warning, queue-adjusted scoring, pause, cancellation, suspension, manual restore, search, filters, card links, trend, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, proxy.');
+  console.log('UI smoke passed: key setup and removal, unified settings, rolling, capacity, temporary concurrency boost and restore warning, queue-adjusted scoring, pause, cancellation, suspension, manual restore, search, filters, card links, trend, matching accounts, account entries, per-account history, recovery configuration and automatic retest, review, gate, threshold, responsive layout, live themes, sandbox, concurrency, min/max timing, auto scoring, limited accounts, periodic schedule, quota windows and refresh, proxy.');
   console.log('Runs:', h.fake.chatCalls.length, 'admin calls:', h.fake.adminCalls.map((x) => x.action).join(','));
 } finally {
   try { await browser?.close(); } catch {}

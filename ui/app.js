@@ -160,7 +160,7 @@ async function api(path, body) {
     init.headers['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
     pendingWrites++;
-  } else init.signal = AbortSignal.timeout(path === '/api/state' ? 8000 : 20000);
+  } else init.signal = AbortSignal.timeout(path.startsWith('/api/state') ? 8000 : 20000);
   try {
     // Keep Magpie Web's proxy prefix. Bound both headers and body reads.
     const res = await fetch('.' + path, init);
@@ -186,9 +186,9 @@ async function api(path, body) {
 }
 
 let nextWake = 0;
-async function readPageState() {
+async function readPageState(refreshQuotas) {
   for (let attempt = 0; ; attempt++) {
-    try { return await api('/api/state'); }
+    try { return await api(refreshQuotas ? '/api/state?quotas=refresh' : '/api/state'); }
     catch (error) {
       if (!error.unreachable || attempt >= 2) throw error;
       if (attempt === 1 && Date.now() >= nextWake) {
@@ -1365,6 +1365,45 @@ function showHistory(row, expanded) {
   if (expanded) for (const run of records) history.append(buildHistoryRow(run));
 }
 
+function quotaPanel(quota) {
+  const panel = node('div', 'quota');
+  if (!quota?.windows?.length) {
+    const reason = { loading: '正在读取额度…', denied: '无权读取额度', unavailable: '额度暂不可用' };
+    panel.classList.add('empty-quota');
+    panel.textContent = reason[quota?.status] || '暂无额度数据';
+    panel.title = '仅显示 Magpie 已读取的订阅额度。可在 Magpie 用量页更新，再刷新此页。';
+    return panel;
+  }
+  const head = node('div', 'quota-head');
+  head.append(node('span', '', '剩余额度'));
+  const time = quota.readAt ? formatTime(quota.readAt) : '';
+  const stale = quota.status === 'stale';
+  head.append(node('span', stale ? 'warn' : '', [stale ? '读取失败，沿用快照' : 'Magpie 快照', time].filter(Boolean).join(' ')));
+  panel.append(head);
+  for (const w of quota.windows) {
+    const line = node('div', 'quota-line');
+    line.append(node('span', 'quota-label', w.label));
+    if (w.pending || w.unlimited) {
+      line.append(node('span', 'quota-note', w.unlimited ? '不限量' : '已重置，待读取'));
+    } else {
+      const percent = w.remaining;
+      const value = percent > 0 && percent < 0.1 ? '<0.1%' : percent > 99.9 && percent < 100 ? '>99.9%' : `${+percent.toFixed(1)}%`;
+      const tone = percent <= 10 ? 'low' : percent <= 25 ? 'warn' : '';
+      const track = node('span', 'quota-track');
+      track.setAttribute('aria-hidden', 'true');
+      const bar = node('span', 'quota-bar');
+      bar.style.width = `${percent}%`;
+      track.append(bar);
+      if (tone) line.classList.add(tone);
+      const reset = w.resetsAt ? `${formatTime(w.resetsAt)} 重置` : '重置时间未知';
+      line.append(track, node('strong', 'quota-left', value), node('span', 'quota-reset', reset));
+      line.title = `${w.label}剩余 ${value} · ${reset}` + (w.credits ? ' · 套餐额度用完后可用额外点数' : '');
+    }
+    panel.append(line);
+  }
+  return panel;
+}
+
 function buildCard(row) {
   const { account, pin, records, running, queued, state, code, reason } = row;
   const [label, tone] = states[state];
@@ -1401,7 +1440,7 @@ function buildCard(row) {
     facts.append(account.boostError ? node('span', 'pill warn', `临时并发上限 ${account.boostLimit}`)
       : node('span', 'pill active', `临时并发 +1 · 上限 ${account.boostLimit}`));
   }
-  wrap.append(facts);
+  wrap.append(facts, quotaPanel(account.quota));
   if (account.boostError) {
     const warning = node('p', 'help error-text', account.boostError);
     warning.setAttribute('role', 'alert');
@@ -1836,9 +1875,9 @@ function canReopen() {
   return !pendingWrites && !view.dirty && !view.creating && !view.savingScore && !$('#review-panel').open;
 }
 
-async function loadState(version) {
+async function loadState(version, refreshQuotas) {
   try {
-    const result = await readPageState();
+    const result = await readPageState(refreshQuotas);
     if (version !== revision) return false;
     if (result.ok !== true || !Array.isArray(result.accounts) || !Array.isArray(result.runs)
       || !Array.isArray(result.schedule?.targets) || !result.recovery
@@ -1890,7 +1929,7 @@ async function loadState(version) {
   }
 }
 
-function refreshState(afterWrite = false) {
+function refreshState(afterWrite = false, refreshQuotas = false) {
   if (afterWrite) revision++;
   if (view.refreshing) return view.refreshing;
   clearTimeout(pollTimer);
@@ -1900,7 +1939,7 @@ function refreshState(afterWrite = false) {
     // old response and obtain one new view for all waiting callers.
     for (;;) {
       const version = revision;
-      const ok = await loadState(version);
+      const ok = await loadState(version, refreshQuotas);
       if (version === revision) return ok;
     }
   })().finally(() => {
@@ -1914,7 +1953,7 @@ function refreshState(afterWrite = false) {
 
 function bind() {
   bindConfig();
-  $('#refresh').addEventListener('click', () => refreshState());
+  $('#refresh').addEventListener('click', () => refreshState(false, true));
   $('#reopen').addEventListener('click', () => location.replace(serviceRoot().href));
   window.addEventListener('online', () => refreshState());
   $('#start-btn').addEventListener('click', (event) => startRun([...view.selectedPins], event.currentTarget));

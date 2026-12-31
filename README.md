@@ -13,6 +13,7 @@
 - **账号范围**　支持 `codex` 和 `chatgpt-api` 订阅账号（`kind: "account"`）。不测试 API key。
 - **检测设置**　从首页进入独立设置页。手动检测和周期检测分别选模型与检测方式，调度容量、自动复测、管理密钥各有独立入口。切换栏目或返回首页保留本次草稿。点「保存设置」一起提交，「放弃修改」恢复上次保存的设置。
 - **额度与并发**　手动和周期均不限制账号总数。音频答题和鹈鹕耗时每账号可测 1–10 次，使用「调度容量」里的并发设置。Dubias 每轮只测一次，最多同时检测 2 个不同账号，同一账号串行。容量保护和临时加额仍适用。后台约每 15 秒巡检。
+- **剩余额度**　账号卡片按 Magpie 快照显示 5 小时和周额度，附重置时间。仅有周额度时只显示一行。点击首页「刷新」重读 Magpie 快照。
 - **鹈鹕耗时评分**　默认 60–120 秒含边界，完成耗时合格记 60 分，超出记 0 分并标记降智。评分阈值默认 60 分。可人工复评或覆盖状态。失败、限额和取消均不评分，不增减连续降智次数。插件不自动判图。
 
 ## 选择测评方式
@@ -99,7 +100,15 @@
 
 到期后沿用判定降智时的模型和思考等级。复测期间保持停调。遇到限额按重置提示等待，网络错误、测试中断或无法匹配原模型时保留标记并稍后重试。服务重启后会继续检查过期任务。人工复评通过或明确恢复插件关闭的账号可以提前解除停调。
 
-**用量与限流**　插件根据本次请求返回的错误判断，无法直接读取订阅的 5 小时或每周剩余额度。Magpie 的[会话数限制](https://github.com/yetone/magpie/blob/887970dc4d294ebede6d8f3d15aeab95b1c78653/internal/gateway/gateway.go#L5284-L5299)和[并发队列已满](https://github.com/yetone/magpie/blob/887970dc4d294ebede6d8f3d15aeab95b1c78653/internal/gateway/gateway.go#L6265-L6274)也会返回 HTTP 429。普通 429、请求过频和容量不足只记录当次失败，不影响原评分，不加入限额复测，不阻止后续周期测试。点「查看」可核对网关响应状态及用量判定依据。
+## 账号剩余额度
+
+账号卡片从 Magpie 的[只读额度快照](https://github.com/yetone/magpie/blob/42717fab7f36dd61fa87c33415267d5444d186f1/internal/gateway/gateway.go#L1849-L1869)获取数据。插件使用 `GET /v1/magpie/quotas?kept=1&holds=0`，一次读取所有账号，不向模型发起额外测试，也不调用厂商刷新接口。打开页面时按需更新，正常缓存 30 秒，点「刷新」可提前读取。想获取新的上游数据，可先在 Magpie 用量页更新，再刷新插件。
+
+- 优先按账号的 [pin](https://github.com/yetone/magpie/blob/42717fab7f36dd61fa87c33415267d5444d186f1/internal/provider/quota_pin.go#L5-L27) 匹配。旧版没有 pin 时仅按同一提供方下唯一的登录名匹配。数据缺失、匹配不唯一或网关不可用时不推算余额。
+- 百分比和进度条表示剩余量。剩余不超过 25% 显示橙色，不超过 10% 显示红色。快照时间和预计重置时间按浏览器本地时区显示。重置后没有新读数时显示「已重置，待读取」。
+- 额度只供查看，不会自动改分、停调或触发复测。套餐窗口显示 0% 时也可能还有额外点数可用。是否限额仍根据请求实际返回的错误判断。
+
+**用量与限流**　插件根据本次请求返回的错误判断是否已触发限额。Magpie 的[会话数限制](https://github.com/yetone/magpie/blob/887970dc4d294ebede6d8f3d15aeab95b1c78653/internal/gateway/gateway.go#L5284-L5299)和[并发队列已满](https://github.com/yetone/magpie/blob/887970dc4d294ebede6d8f3d15aeab95b1c78653/internal/gateway/gateway.go#L6265-L6274)也会返回 HTTP 429。普通 429、请求过频和容量不足只记录当次失败，不影响原评分，不加入限额复测，不阻止后续周期测试。点「查看」可核对网关响应状态及用量判定依据。
 
 **限额恢复复测**　上游明确返回 `usage_limit_reached` 等用量错误码或提示用量已达上限时，保留原有评分和开关，周期任务跳过该账号。复测默认启用，优先采用上游重置时间，其次采用 `Retry-After`。没有时间提示时，插件默认约 15 分钟后试一次，这只是复测时间。复测再次确认用量受限才会重新排期。降智补测因限额中断时仍沿用原方式和模型。Dubias 始终沿用触发限额时的原模型和固定参数。除此之外，选「自动」时沿用最近一次测试，也可指定模型与思考等级。手动成功后取消尚未发出的重复复测。
 
@@ -128,7 +137,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.13.1.tgz
+PKG=magpie-pelican-eval-0.14.0.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -218,7 +227,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.13.1.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.14.0.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)
