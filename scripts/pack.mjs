@@ -35,6 +35,13 @@ const expected = [
   'LICENSE', 'README.md', 'package.json', 'index.mjs',
   'lib/admin.mjs', 'lib/boost.mjs', 'lib/gateway.mjs', 'lib/prompt.mjs', 'lib/rotation.mjs',
   'lib/service.mjs', 'lib/store.mjs', 'lib/timing.mjs',
+  'assets/digits.wav', 'lib/joint.mjs', 'lib/probe.mjs',
+  'lib/fingerprints.mjs', 'vendor/NOTICE.md', 'vendor/dubias/LICENSE',
+  'vendor/dubias/bank.json', 'vendor/dubias/detector.bin', 'vendor/dubias/challenge-browser.js',
+  'vendor/dubias/detector-codec.js', 'vendor/dubias/fingerprint-core.js', 'vendor/dubias/positional.js',
+  'vendor/dubias/rerank-wasm.js', 'vendor/dubias/rerank.js', 'vendor/dubias/shared-detector.js',
+  'vendor/modeltrace/LICENSE', 'vendor/modeltrace/bank.json', 'vendor/modeltrace/challenge-browser.js',
+  'vendor/modeltrace/fingerprint-core.js',
   'page/boot.js', 'page/icon.svg', 'page/index.html', 'ui/app.js', 'ui/index.html', 'ui/style.css',
   'docs/screenshots/ui-smoke.png', 'docs/screenshots/ui-dark.png',
 ];

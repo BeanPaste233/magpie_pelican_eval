@@ -133,10 +133,10 @@ input[type="checkbox"] { width: 15px; height: 15px; flex: none; }
 .running-row { background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; gap: 12px; padding: 4px 6px 4px 10px; }
 .running-account, .dispatch, #exceptions button, .filter { border: 0; font-weight: 600; }
 .running-account:hover, #exceptions button:hover { text-decoration: underline; }
-.running-account { background: none; padding: 0; display: flex; align-items: center; flex: 1; gap: 7px; }
+.running-account { background: none; padding: 0; display: flex; align-items: center; flex: 1; min-width: 0; gap: 7px; }
 .running-account span { color: var(--fg); font-weight: 400; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .running-row .btn { color: var(--accent); background: var(--card); }
-.run-stage { white-space: nowrap; }
+.run-stage { min-width: 0; max-width: 45%; text-align: right; }
 .dispatch { color: var(--fg-2); background: var(--pill); }
 .dispatch.passed { background: var(--green-soft); color: var(--green); }
 .dispatch.queued, .dispatch:hover { box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); }
@@ -231,6 +231,9 @@ dialog::backdrop { background: rgba(16, 16, 24, .36); }
 .preview-box, .review-side { min-width: 0; gap: 10px; }
 #review-preview { width: 100%; height: min(58vh, 520px); min-height: 280px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
 .raw-text { max-height: 280px; overflow: auto; }
+#review-check-list { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+#review-check-list li { background: var(--card-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 8px 10px; }
+#review-check-list li p { margin-top: 4px; white-space: pre-wrap; }
 .meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; font-size: 12px; }
 .meta dt { color: var(--muted); }
 .meta dd { margin: 0; }
@@ -255,6 +258,7 @@ dialog::backdrop { background: rgba(16, 16, 24, .36); }
   .card:not(.lanes), .lane, .review-body, .review-head { padding: 13px; }
   .lane-foot { padding: 10px 13px; }
   .cards { grid-template-columns: minmax(0, 1fr); }
+  .config-grid .field:has(#prompt-select, #schedule-prompt) { grid-column: 1 / -1; }
   .run-actions { justify-content: space-between; flex: 1 0 auto; }
   #test-config > .section-head { align-items: flex-start; }
   #test-config > .section-head .heading { flex: 1; }

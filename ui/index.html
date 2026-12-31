@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>鹈鹕测评</title>
+  <title>账号降级检测</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
 <main class="main">
   <header class="topbar">
-    <h1><img src="./favicon.svg" alt="" width="32" height="32">鹈鹕测评</h1>
+    <h1><img src="./favicon.svg" alt="" width="32" height="32">账号降级检测</h1>
     <button id="refresh" class="btn" type="button">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>刷新
     </button>
@@ -52,7 +52,7 @@
           <label class="field"><span>最短合格时间（秒）</span><input id="min-seconds" type="number" min="0" max="86400" step="1" inputmode="numeric" required></label>
           <label class="field"><span>最长合格时间（秒）</span><input id="max-seconds" type="number" min="1" max="86400" step="1" inputmode="numeric" required></label>
         </div>
-        <p class="help">鹈鹕测试自动扣除 Magpie 报告的排队时间，未报告时按总耗时计算。耗时在范围内（含边界）默认评 60 分，超出范围评 0 分并标记降智。时间门限只影响之后完成的鹈鹕测试。评分阈值用于鹈鹕测试和按阈值换算的人工复评。</p>
+        <p class="help">鹈鹕测试自动扣除 Magpie 报告的排队时间，未报告时按总耗时计算。时间门限只影响之后完成的鹈鹕测试。评分阈值用于鹈鹕测试和按阈值换算的人工复评。</p>
       </section>
       <section id="admin-fields" class="setting">
         <h3>管理密钥</h3>
@@ -61,7 +61,7 @@
         <label class="check-line"><input id="admin-clear" type="checkbox">清除已保存的本机密钥</label>
         <details class="details">
           <summary>如何创建管理密钥？</summary>
-          <pre class="codeblock">magpie gateway-key add "Pelican Eval Admin"
+          <pre class="codeblock">magpie gateway-key add "Account Detection Admin"
 magpie gateway-key admin &lt;id&gt; local</pre>
           <p class="help">复制第一条命令输出的一次性密钥，第二条命令仅授予本机管理权限。密钥保存在插件服务端，环境变量 <code>MAGPIE_PELICAN_ADMIN_KEY</code> 优先。</p>
         </details>
@@ -186,6 +186,10 @@ magpie gateway-key admin &lt;id&gt; local</pre>
           <iframe id="review-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="鹈鹕输出预览" hidden></iframe>
           <p id="review-no-preview" class="help" hidden>未提取到完整的 HTML，请查看原始回答。</p>
         </div>
+        <section id="review-checks" aria-labelledby="review-check-heading" hidden>
+          <h3 id="review-check-heading">分项结果</h3>
+          <ul id="review-check-list"></ul>
+        </section>
         <details id="review-answer" class="details">
           <summary>原始回答</summary>
           <pre id="review-raw" class="raw-text"></pre>

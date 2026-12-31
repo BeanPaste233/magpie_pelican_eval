@@ -20,11 +20,13 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
     providers: [{ id: 'codex', maxConcurrency: 3, pluginConcurrency: 0, accountConcurrency: { 'a@example.com': 2 } }],
     concurrencyCalls: [],
     chatCalls: [],
+    probeCalls: [],
     adminCalls: [],
     adminAttempts: [],
     routeCalls: [],
   };
   let chatHandler = null;
+  let probeHandler = null;
   let routeHandler = null;
   let concurrencyHandler = null;
   const server = http.createServer(async (req, res) => {
@@ -69,6 +71,18 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
       if (req.method === 'GET' && url.pathname === '/v1/magpie/concurrency' && (state.lanes || state.active)) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ object: 'concurrency', data: state.lanes || {}, active: state.active || [] }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/models') {
+        const data = state.accounts.flatMap(a => a.models.map(m => ({ id: m.id, modalities: { input: state.inputs || ['text', 'audio'] } })));
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/v1/responses') {
+        const call = { headers: req.headers, body: await readBody(req) };
+        state.probeCalls.push(call);
+        if (probeHandler) await probeHandler(call, res);
+        else res.writeHead(503).end();
         return;
       }
       if (req.method === 'GET' && url.pathname === '/v1/magpie/accounts') {
@@ -168,6 +182,7 @@ export async function startFakeGateway({ accounts, adminKey = 'test-admin-key' }
       account.on = Boolean(on);
     },
     setChatHandler(fn) { chatHandler = fn; },
+    setProbeHandler(fn) { probeHandler = fn; },
     setRouteHandler(fn) { routeHandler = fn; },
     setConcurrencyHandler(fn) { concurrencyHandler = fn; },
     get routeCalls() { return state.routeCalls; },

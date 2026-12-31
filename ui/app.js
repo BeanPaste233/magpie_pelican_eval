@@ -90,7 +90,7 @@ function scoreDuration(run) {
   return run.scoreDurationMs ?? run.durationMs;
 }
 function resultDuration(run) {
-  if (isKeywordRun(run)) return run.durationMs == null ? '' : '总耗时 ' + formatDuration(run.durationMs);
+  if (!isPelicanRun(run)) return run.durationMs == null ? '' : '总耗时 ' + formatDuration(run.durationMs);
   const ms = scoreDuration(run);
   if (ms == null) return '';
   return (run.queueMs > 0 && run.scoreDurationMs != null ? '净耗时 ' : '') + formatDuration(ms);
@@ -109,17 +109,17 @@ function statusName(run) {
   if (run.failureKind === 'busy') return '并发或容量受限';
   if (run.failureKind === 'unverified') return '旧版标记待核实';
   if (run.status === 'queued') return '排队中';
-  if (run.status === 'running') return '生成中';
-  if (run.status === 'done') return run.reviewedAt ? ('已评分 · ' + run.reviewScore + ' 分') : '待评分';
-  if (run.status === 'failed') return '失败';
+  if (run.status === 'running') return isJointRun(run) ? '检测中' : '生成中';
+  if (run.status === 'done') return scored(run) ? ('已评分 · ' + run.reviewScore + ' 分') : '待评分';
+  if (run.status === 'failed') return isJointRun(run) ? '未判定' : '失败';
   if (run.status === 'cancelled') return '已取消';
   return run.status;
 }
 function statusTone(run) {
   if (['rate_limit', 'throttled', 'busy', 'unverified'].includes(run.failureKind)) return 'warn';
-  if (run.status === 'failed') return 'bad';
+  if (run.status === 'failed') return isJointRun(run) ? 'warn' : 'bad';
   if (run.status === 'cancelled') return 'neutral';
-  if (run.status === 'done') return run.reviewedAt ? 'neutral' : 'warn';
+  if (run.status === 'done') return scored(run) ? 'neutral' : 'warn';
   return 'active';
 }
 
@@ -214,23 +214,42 @@ function buildSelect(select, items, selectedValue, disabled) {
   select.disabled = Boolean(disabled);
 }
 
-const pelicanPrompt = { id: 'pelican-original-v1', label: '鹈鹕耗时', expected: null };
+const pelicanPrompt = {
+  id: 'pelican-original-v1', label: '鹈鹕耗时',
+  rule: '耗时在合格范围内（含边界）自动评 60 分，按评分阈值判定调度。超出范围评 0 分并标记降智。',
+};
+const jointPromptIds = new Set(['audio-quiz-v1', 'dual-fingerprint-v1']);
+const legacyPromptIds = new Set(['dingdong-v1', 'ciallo-v1']);
+const retiredPrompt = {
+  label: '已停用的历史短句', rule: '保留当时的评分和原始回答。',
+};
 
 function testPrompts() {
-  return view.data?.testPrompts?.length ? view.data.testPrompts : [pelicanPrompt];
+  const available = view.data?.testPrompts?.filter(({ id }) => id === pelicanPrompt.id || jointPromptIds.has(id));
+  return available?.length ? available : [pelicanPrompt];
 }
 
 function testPrompt(id) {
-  return testPrompts().find((prompt) => prompt.id === id) || pelicanPrompt;
+  if (!id) id = pelicanPrompt.id;
+  if (legacyPromptIds.has(id)) return retiredPrompt;
+  return testPrompts().find((prompt) => prompt.id === id)
+    || (id === pelicanPrompt.id ? pelicanPrompt : { label: '未知检测方式' });
 }
 
-function isKeywordRun(run) {
-  return run.reviewSource === 'keyword' || testPrompt(run.promptId).expected !== null;
+function isJointRun(run) {
+  return run.reviewSource === 'joint' || jointPromptIds.has(run.promptId);
 }
 
 function promptRule(prompt) {
-  return prompt.expected === null ? '耗时在合格范围内（含边界）自动评 60 分，按评分阈值判定调度。超出范围评 0 分并标记降智。'
-    : `回复包含「${prompt.expected}」（区分大小写和空格）即评 60 分、可调度，否则评 0 分、降智。`;
+  return prompt.rule || (prompt.id === pelicanPrompt.id ? pelicanPrompt.rule : '');
+}
+
+function runPrompt(run) {
+  return run.reviewSource === 'keyword' ? retiredPrompt : testPrompt(run.promptId);
+}
+
+function isPelicanRun(run) {
+  return (!run.promptId || run.promptId === pelicanPrompt.id) && !usesFixedScore(run);
 }
 
 // Configuration comes first. Keep provider-qualified model IDs distinct even
@@ -370,7 +389,7 @@ const promptPickers = [
 
 function renderPromptRule([select, help]) {
   const prompt = testPrompt($(select).value);
-  $(help).textContent = prompt.expected === null ? '' : promptRule(prompt);
+  $(help).textContent = promptRule(prompt);
 }
 
 function fillEffort([model, effort], selected) {
@@ -531,7 +550,8 @@ function renderConfig() {
     d.cooldownEnabled ? `冷却 ${formatInterval(d.firstRetryMinutes)} / ${formatInterval(d.secondRetryMinutes)}` : '短冷却已关',
     `连续 ${d.streakLimit} 次停调 ${d.suspensionDays} 天`,
     d.recovery.enabled ? '限额恢复复测' : '限额复测已关',
-    d.schedule.enabled ? `周期 ${testPrompt(d.schedule.promptId).label} · ${formatInterval(d.schedule.intervalMinutes)} · ${d.schedule.targets.length} 个账号` : '周期未启用',
+    d.schedule.enabled ? `周期 ${testPrompt(d.schedule.promptId).label} · ${formatInterval(d.schedule.intervalMinutes)} · ${d.schedule.targets.length} 个账号`
+      : d.schedule.lastError?.includes('停用') ? '旧周期题目已停用，请重新选择测试方式' : '周期未启用',
   ];
   $('#config-summary').replaceChildren(...parts.map((part) => node('span', '', part)));
   renderSchedule();
@@ -654,8 +674,9 @@ const busy = (r) => r.status === 'queued' || r.status === 'running';
 const gateHeld = (a) => a.testingOff || a.boostLimit != null;
 const restorable = (a) => a.gate?.ownedOff && !gateHeld(a);
 const scored = (r) => r.status === 'done' && Number.isFinite(r.reviewScore);
+const usesFixedScore = (r) => r.reviewSource === 'joint' || r.reviewSource === 'keyword';
 const passed = (r) => scored(r) && (r.reviewState ? r.reviewState === 'schedulable'
-  : r.reviewSource === 'keyword' ? r.reviewScore === 60 : r.reviewScore >= view.data.threshold);
+  : usesFixedScore(r) ? r.reviewScore === 60 : r.reviewScore >= view.data.threshold);
 const sourceLabel = (r) => ({ schedule: '周期', recovery: '限额自动复测', cooldown: '降智复测' }[r.source] || '手动');
 
 function makeButton(text, cls, click) {
@@ -895,8 +916,13 @@ function timingAssessment(run) {
 }
 
 function runAssessment(run) {
-  if (!isKeywordRun(run)) return timingAssessment(run);
+  if (isPelicanRun(run)) return timingAssessment(run);
   if (run.status !== 'done') return null;
+  if (run.reviewSource === 'joint' && scored(run)) {
+    return passed(run)
+      ? { tone: 'ok', label: '联合检测通过', reason: run.reviewReason }
+      : { tone: 'bad', label: '联合检测未通过', reason: run.reviewReason };
+  }
   if (run.reviewSource === 'keyword') {
     return passed(run)
       ? { tone: 'ok', label: '关键词命中 · 可调度', reason: run.reviewReason }
@@ -915,6 +941,7 @@ function progressText(run) {
   if (run.status !== 'running') return '';
   const p = run.progress;
   const elapsed = formatElapsed(Date.now() - (run.startedAt || run.createdAt || Date.now()));
+  if (isJointRun(run)) return `${p?.stage || '正在启动联合检测'} · 已用时 ${elapsed}`;
   if (!p || !p.dispatchedAt) return `正在启动请求 · 已用时 ${elapsed}`;
   const route = p.route;
   const chars = p.contentChars || 0;
@@ -940,7 +967,7 @@ function updateRunProgress() {
   for (const el of document.querySelectorAll('.run-progress, .run-stage')) {
     const run = tasks.get(el.dataset.runId);
     if (!run) continue;
-    if (el.classList.contains('run-stage')) {
+    if (el.classList.contains('run-stage') && !isJointRun(run)) {
       const p = run.progress;
       const phase = p?.route?.done ? '收尾中' : p?.contentChars ? '输出中' : p?.reasoningChars ? '思考中'
         : p?.waitPhase === 'slot' ? '等待并发名额' : p?.waitPhase === 'rpm' ? '等待每分钟额度' : '请求中';
@@ -980,7 +1007,7 @@ function buildHistoryRow(run) {
   const row = node('div', 'history-run');
   row.dataset.runId = run.id;
   const info = node('div', 'history-info');
-  const prompt = testPrompt(run.promptId);
+  const prompt = runPrompt(run);
   const head = node('div', 'history-headline');
   const method = node('span', 'pill neutral', prompt.label);
   method.title = promptRule(prompt);
@@ -1017,7 +1044,7 @@ function buildTrend(records) {
     const tone = !run ? 'blank' : scored(run) ? passed(run) ? 'ok' : 'bad' : run.failureKind === 'rate_limit' ? 'warn' : 'skip';
     const mark = run ? makeButton({ ok: '✓', bad: '×', warn: '!', skip: '–' }[tone], tone, () => loadRun(run.id)) : node('span', tone);
     if (run) {
-      mark.title = [formatTime(run.createdAt), testPrompt(run.promptId).label, statusName(run), resultDuration(run)].filter(Boolean).join(' · ');
+      mark.title = [formatTime(run.createdAt), runPrompt(run).label, statusName(run), resultDuration(run)].filter(Boolean).join(' · ');
       mark.setAttribute('aria-label', '查看记录 ' + mark.title);
     }
     track.append(mark);
@@ -1113,12 +1140,13 @@ function buildCard(row) {
   if (display != null) topLine.append(node('strong', 'score', `${latest && !scored(latest) ? '上次 ' : ''}${display} 分`));
   outcome.append(topLine);
   if (latest) {
-    const prompt = testPrompt(latest.promptId);
+    const prompt = runPrompt(latest);
     const parts = [sourceLabel(latest), prompt.label, latest.modelName || latest.model, latest.effort || '默认',
       resultDuration(latest), formatTime(latest.finishedAt || latest.createdAt)];
     const detail = node('p', 'help', parts.filter(Boolean).join(' · '));
     detail.title = [promptRule(prompt), latest.reviewSource === 'keyword' && assessment?.reason].filter(Boolean).join(' ');
     outcome.append(detail);
+    if (latest.reviewSource === 'joint' && assessment?.reason) outcome.append(node('p', 'help', assessment.reason));
     if (latest.error && latest.failureKind !== 'rate_limit') outcome.append(node('p', 'help error-text', latest.error));
   }
   if (account.stateReason === 'restore' || account.stateReason === 'override') {
@@ -1127,7 +1155,7 @@ function buildCard(row) {
   if (latest && scored(latest) && account.scoreContext?.runId && account.scoreContext.runId !== latest.id) {
     outcome.append(node('p', 'help', `当前调度评分 ${account.score} 分 · 取自历史复评`));
   }
-  if (account.note && !['timing', 'keyword'].includes(account.scoreContext?.source)) {
+  if (account.note && !['timing', 'keyword', 'joint'].includes(account.scoreContext?.source)) {
     outcome.append(node('p', 'help note', '备注 ' + account.note));
   }
   wrap.append(outcome, buildTrend(records));
@@ -1135,7 +1163,7 @@ function buildCard(row) {
   if (running || queued.length) {
     const active = node('div', 'task');
     const task = running || queued[0];
-    const text = `${sourceLabel(task)}${running ? '测试中' : '排队中'} · ${testPrompt(task.promptId).label}${queued.length ? ` · ${queued.length} 项待执行` : ''}`;
+    const text = `${sourceLabel(task)}${running ? '测试中' : '排队中'} · ${runPrompt(task).label}${queued.length ? ` · ${queued.length} 项待执行` : ''}`;
     active.append(node('strong', '', text), actionButton(task));
     if (running) active.append(runProgressLine(running));
     wrap.append(active);
@@ -1201,7 +1229,7 @@ async function cancelRun(id, button) {
 function renderReviewMetaSection() {
   const run = view.selectedRun;
   if (!run) return;
-  const prompt = testPrompt(run.promptId);
+  const prompt = runPrompt(run);
   const meta = $('#review-meta');
   meta.replaceChildren();
   const add = (key, value) => {
@@ -1214,8 +1242,9 @@ function renderReviewMetaSection() {
   add('服务商', run.provider);
   add('模型', (run.modelName || run.model) + (run.modelName && run.modelName !== run.model ? '（' + run.model + '）' : ''));
   add('思考等级', run.effort || '默认（未传）');
-  add('题面', `${prompt.label}（${run.promptId || prompt.id}）`);
-  add('自动评分规则', promptRule(prompt));
+  const promptId = run.promptId || prompt.id;
+  add('题面', promptId ? `${prompt.label}（${promptId}）` : prompt.label);
+  if (promptRule(prompt)) add('自动评分规则', promptRule(prompt));
   add('状态', statusName(run));
   if (run.failureStatus) add('网关响应', `HTTP ${run.failureStatus}`);
   if (run.limitEvidence && run.status === 'failed') {
@@ -1224,18 +1253,18 @@ function renderReviewMetaSection() {
   if (run.boostLimit != null) add('临时并发上限', run.boostLimit);
   add('总耗时', formatDuration(run.durationMs));
   const assessment = runAssessment(run);
-  if (isKeywordRun(run)) {
-    if (assessment) add(run.reviewSource === 'keyword' ? '关键词判定' : '人工评分',
-      [assessment.label, assessment.reason].filter(Boolean).join(' · '));
-  } else {
+  if (isPelicanRun(run)) {
     add('Magpie 排队', run.queueMs == null ? '未报告' : formatDuration(run.queueMs));
     add('评分耗时', formatDuration(scoreDuration(run)) + (run.queueMs == null && run.durationMs != null ? '（按总耗时）' : ''));
     add('耗时判定', assessment?.reason);
+  } else if (assessment) {
+    const key = run.reviewSource === 'joint' ? '联合判定' : run.reviewSource === 'keyword' ? '关键词判定' : '人工评分';
+    add(key, [assessment.label, assessment.reason].filter(Boolean).join(' · '));
   }
   add('用量', usageText(run.usage));
   add('完成原因', run.finishReason || '—');
   if (run.responseProvider || run.responseModel) add('实际响应', [run.responseProvider, run.responseModel].filter(Boolean).join(' / '));
-  if (run.error && run.failureKind !== 'rate_limit') add('错误', run.error);
+  if (run.error && run.failureKind !== 'rate_limit' && !isJointRun(run)) add('错误', run.error);
 }
 
 function updateReviewAccess() {
@@ -1256,13 +1285,12 @@ function renderReviewStatus(run) {
   } else if (run.status === 'done') {
     if (run.reviewSource === 'manual') {
       message = '已人工复评。可修改分数和备注后再次保存。';
-    } else if (isKeywordRun(run)) {
-      const label = runAssessment(run)?.label || '等待关键词评分';
-      message = `${label}。可修改分数和备注后保存，人工重新应用。`;
-    } else {
+    } else if (isPelicanRun(run)) {
       message = run.reviewSource === 'timing' && run.reviewScore === 0
         ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
         : '已按耗时门限自动评分；可修改分数和备注后保存，人工重新应用。';
+    } else {
+      message = '可修改分数和备注后保存，人工重新应用。';
     }
   } else if (run.status === 'failed') {
     message = (run.error || '测试失败') + '。本次不计分。';
@@ -1272,30 +1300,52 @@ function renderReviewStatus(run) {
   setInline($('#review-status'), message, run.status === 'failed' && !limited ? 'error' : '');
 }
 
+function renderReviewReport(run) {
+  const isJoint = isJointRun(run);
+  const checks = isJoint && Array.isArray(run.checks) ? run.checks : [];
+  const list = $('#review-check-list');
+  const states = { pass: ['ok', '通过'], fail: ['bad', '未通过'], unknown: ['warn', '未判定'] };
+  list.replaceChildren(...checks.map(({ label, status, detail }) => {
+    const [tone, text] = Object.hasOwn(states, status) ? states[status] : states.unknown;
+    const item = node('li');
+    const heading = node('div', 'heading');
+    heading.append(node('strong', '', label), node('span', 'pill ' + tone, text));
+    item.append(heading);
+    if (detail) item.append(node('p', 'help', detail));
+    return item;
+  }));
+  $('#review-checks').hidden = checks.length === 0;
+
+  const answer = $('#review-answer');
+  answer.querySelector('summary').textContent = isJoint ? '原始报告' : '原始回答';
+  answer.hidden = isJoint && !run.content;
+  answer.open = isJoint ? checks.length === 0 : !isPelicanRun(run);
+  $('#review-raw').textContent = isJoint ? (run.content || '') : run.failureKind === 'rate_limit'
+    ? '（本次没有回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
+}
+
 function renderReview() {
   const run = view.selectedRun;
   if (!run) return;
-  const prompt = testPrompt(run.promptId);
-  const keyword = isKeywordRun(run);
-  const title = keyword ? `${prompt.label}测试结果` : '鹈鹕测试结果';
-  $('#review-title').textContent = run.failureKind ? statusName(run) : run.status === 'failed' ? '测试失败' : title;
+  const pelican = isPelicanRun(run);
+  const title = pelican ? '鹈鹕测试结果' : `${runPrompt(run).label} · 检测结果`;
+  $('#review-title').textContent = run.failureKind || run.status === 'failed' ? statusName(run) : title;
   $('#review-sub').textContent = run.id + ' · ' + formatTime(run.createdAt);
   renderReviewMetaSection();
   renderReviewStatus(run);
 
   const frame = $('#review-preview');
   const noPreview = $('#review-no-preview');
-  $('#review-visual').hidden = keyword;
-  $('#review-answer').open = keyword;
-  const showPreview = !keyword && Boolean(run.previewDocument);
+  $('#review-visual').hidden = !pelican;
+  const showPreview = pelican && Boolean(run.previewDocument);
   frame.hidden = !showPreview;
   if (showPreview) frame.srcdoc = run.previewDocument;
   else frame.removeAttribute('srcdoc');
-  noPreview.hidden = keyword || showPreview;
+  noPreview.hidden = !pelican || showPreview;
   if (!noPreview.hidden) {
     noPreview.textContent = run.status === 'done' ? '回答中没有提取到完整的 HTML 代码块；请查看原始回答并人工评分。' : '没有可预览的 HTML。';
   }
-  $('#review-raw').textContent = run.failureKind === 'rate_limit' ? '（本次没有回答正文。）' : (run.content || (run.error ? ('错误：' + run.error) : '（尚无回答正文）'));
+  renderReviewReport(run);
 
   const form = $('#score-form');
   form.hidden = run.status !== 'done';
@@ -1308,7 +1358,7 @@ function renderReview() {
     $('#score-number').value = String(initial);
     $('#state-override').value = run.reviewOverride || '';
     const account = view.data ? view.data.accounts.find((a) => a.pin === run.accountPin) : null;
-    $('#score-note').value = run.reviewSource === 'keyword' ? '' : (run.reviewReason ?? (account?.scoreContext?.runId === run.id ? account.note : ''));
+    $('#score-note').value = usesFixedScore(run) ? '' : (run.reviewReason ?? (account?.scoreContext?.runId === run.id ? account.note : ''));
   }
 }
 
@@ -1337,6 +1387,7 @@ function clearReview() {
   frame.replaceWith(blank);
   $('#review-raw').textContent = '';
   $('#review-answer').open = false;
+  $('#review-check-list').replaceChildren();
   view.selectedRunId = null;
   view.selectedRun = null;
 }
@@ -1605,7 +1656,7 @@ function bind() {
 async function init() {
   bind();
   if (location.protocol !== 'http:' && location.protocol !== 'https:') {
-    showNotice('此页面只能通过 Magpie 的鹈鹕测评插件打开。');
+    showNotice('此页面只能通过 Magpie 的账号降级检测插件打开。');
     return;
   }
   for (const section of document.querySelectorAll('main > section')) section.inert = true;

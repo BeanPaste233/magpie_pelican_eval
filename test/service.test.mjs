@@ -6,6 +6,7 @@ import { PELICAN_PROMPT, PROMPT_SHA256 } from '../lib/prompt.mjs';
 import { normaliseState } from '../lib/store.mjs';
 import { makeHarness, startRunAndWait, waitFor } from './helpers/harness.mjs';
 import { sampleAccounts } from './helpers/fake-gateway.mjs';
+import { audioId, fingerprintId, answerProbe, successfulProbes } from './helpers/probes.mjs';
 
 function acct(state, pin) { return state.accounts.find((a) => a.pin === pin); }
 // These cases exercise the direct (non-rolling) scheduler. Rotation and its
@@ -28,39 +29,30 @@ test('state exposes only ChatGPT subscription accounts and their model/level met
   assert.equal(state.runs.length, 0);
 });
 
-test('keyword tests send the exact prompt and qualify only on a literal match in the visible answer', async (t) => {
+test('retired prompts are never submitted and old results remain available', async (t) => {
   const h = await makeHarness(t);
-  await h.call('/api/config', { rolling: false, threshold: 95, minSeconds: 60, maxSeconds: 120 });
   const pin = 'codex/acct-a';
-  const request = { accounts: [pin], modelId: 'codex/gpt-5.5' };
-  const cases = [
-    ['dingdong-v1', '叮咚鸡', '前缀 大狗叫 后缀', 60],
-    ['dingdong-v1', '叮咚鸡', '小狗叫', 0],
-    ['ciallo-v1', 'Ciallo', 'Ciallo～(∠・ω<)⌒★', 0],
-    ['ciallo-v1', 'Ciallo', '你好，Ciallo～(∠・ω< )⌒★！ <html><svg></svg></html>', 60],
-  ];
-  assert.equal((await h.request('/api/runs', { ...request, promptId: 'unknown' })).status, 400);
-  assert.equal((await h.request('/api/config', { promptId: 'unknown' })).status, 400);
-  assert.equal((await h.request('/api/schedule', { enabled: false, promptId: 'unknown' })).status, 400);
-  for (const [promptId, question, answer, score] of cases) {
-    h.fake.setChatHandler((_, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-      choices: [{ message: { content: answer, reasoning_content: '大狗叫 Ciallo～(∠・ω< )⌒★' }, finish_reason: 'stop' }],
-    })));
-    const { runIds: [id] } = await h.call('/api/runs', { ...request, promptId });
-    const run = await h.waitRun(id);
-    assert.deepEqual(h.fake.chatCalls.at(-1).body.messages, [{ role: 'user', content: question }]);
-    assert.equal(run.promptId, promptId);
-    assert.equal(run.reviewSource, 'keyword');
-    assert.equal(run.reviewScore, score);
-    assert.equal(run.reviewState, score ? 'schedulable' : 'degraded');
-    assert.equal(run.scoreDurationMs, null);
-    assert.equal(run.hasPreview, false);
-    const full = await h.call('/api/runs/' + id);
-    assert.equal(full.content, answer);
-    assert.equal(full.previewDocument, null);
+  const state = await h.getState();
+  assert.deepEqual(state.testPrompts.map(p => p.id), ['pelican-original-v1', audioId, fingerprintId]);
+  for (const promptId of ['dingdong-v1', 'ciallo-v1']) {
+    const request = { accounts: [pin], modelId: 'codex/gpt-5.5', promptId };
+    assert.equal((await h.request('/api/runs', request)).status, 400);
+    assert.equal((await h.request('/api/config', { promptId })).status, 400);
+    assert.equal((await h.request('/api/schedule', { enabled: false, promptId })).status, 400);
+    const old = normaliseState({ settings: { promptId }, schedule: { enabled: true, targets: [pin], modelId: request.modelId, promptId },
+      accounts: { [pin]: { rateLimitAt: 1, limitEvidence: 'usage_message', recoveryPending: true, rateLimitPromptId: promptId } },
+      runs: [{ id: 'old', status: 'done', promptId, reviewSource: 'keyword', reviewScore: 60, content: '历史' },
+        { id: 'waiting', status: 'queued', accountPin: pin, promptId }] });
+    assert.equal(old.schedule.enabled, false);
+    assert.match(old.schedule.lastError, /停用/);
+    assert.deepEqual(old.schedule.targets, [pin]);
+    assert.equal(old.settings.promptId, 'pelican-original-v1');
+    assert.equal(old.accounts[pin].recoveryPending, false);
+    assert.equal(old.runs[0].reviewScore, 60);
+    assert.equal(old.runs[0].content, '历史');
+    assert.equal(old.runs[1].status, 'cancelled');
   }
-  assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off', 'on']);
-  assert.equal((await h.call('/api/scores', { runId: (await h.getState()).runs[0].id, score: 100 })).ok, true);
+  assert.equal(h.fake.state.probeCalls.length + h.fake.chatCalls.length, 0);
 });
 
 test('manual and scheduled prompts are saved independently and queued prompts survive restart', async (t) => {
@@ -70,16 +62,13 @@ test('manual and scheduled prompts are saved independently and queued prompts su
   const modelId = 'codex/gpt-5.5';
   await h.call('/api/queue', { paused: true });
   const { schedule } = await h.call('/api/config', {
-    rolling: false, promptId: 'dingdong-v1',
-    schedule: { enabled: true, intervalMinutes: 60, targets: [pin], modelId, count: 1, promptId: 'ciallo-v1' },
+    rolling: false, promptId: audioId,
+    schedule: { enabled: true, intervalMinutes: 60, targets: [pin], modelId, count: 1, promptId: fingerprintId },
   });
   const { runIds: [id] } = await h.call('/api/runs', { accounts: [pin], modelId });
   await h.call('/api/config', { promptId: 'pelican-original-v1' });
   await h.svc.close();
-  h.fake.setChatHandler((call, res) => {
-    const reply = call.body.messages[0].content === '叮咚鸡' ? '大狗叫' : 'Ciallo～(∠・ω< )⌒★';
-    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: reply } }] }));
-  });
+  h.fake.setProbeHandler(successfulProbes());
   const svc = await createEvalService({ dataDir: h.dataDir, port: 0, gatewayBase: h.fake.url, now: () => clock, log: () => {} });
   try {
     await withTestPort(port => svc.listen(port));
@@ -96,47 +85,47 @@ test('manual and scheduled prompts are saved independently and queued prompts su
     let state = await call('state');
     assert.equal(state.runs.filter(r => r.source === 'schedule').length, 1);
     assert.equal(state.promptId, 'pelican-original-v1');
-    assert.equal(state.schedule.promptId, 'ciallo-v1');
-    assert.equal(state.runs.find(r => r.id === id).promptId, 'dingdong-v1');
+    assert.equal(state.schedule.promptId, fingerprintId);
+    assert.equal(state.runs.find(r => r.id === id).promptId, audioId);
     await call('queue', { paused: false });
     state = await waitFor(async () => {
       const snapshot = await call('state');
       return snapshot.runs.every(r => r.status === 'done') ? snapshot : null;
     });
-    assert.deepEqual(h.fake.chatCalls.map(c => c.body.messages[0].content).sort(), ['Ciallo', '叮咚鸡']);
-    assert.ok(state.runs.every(r => r.reviewScore === 60 && r.reviewSource === 'keyword'));
+    assert.equal(h.fake.state.probeCalls.length, 8);
+    assert.equal(state.runs.find(r => r.promptId === audioId).reviewScore, 60);
+    assert.equal(state.runs.find(r => r.promptId === fingerprintId).reviewScore, 0);
+    assert.ok(state.runs.every(r => r.reviewSource === 'joint'));
   } finally { await svc.close(); }
 });
 
-test('cooldown and quota recovery reuse the original keyword prompt', async (t) => {
+test('cooldown and quota recovery reuse the original joint method', async (t) => {
   let clock = Date.now();
   const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
   const pin = 'codex/acct-a';
   const base = { accounts: [pin], modelId: 'codex/gpt-5.5' };
-  const answer = (res, content) => res.writeHead(200, { 'content-type': 'application/json' })
-    .end(JSON.stringify({ choices: [{ message: { content } }] }));
   await h.call('/api/config', { rolling: false, firstRetryMinutes: 1 });
-  h.fake.setChatHandler((_, res) => answer(res, '缺少关键词'));
-  const { runIds: [failed] } = await h.call('/api/runs', { ...base, promptId: 'dingdong-v1' });
+  h.fake.setProbeHandler((_, res) => answerProbe(res, '724'));
+  const { runIds: [failed] } = await h.call('/api/runs', { ...base, promptId: audioId });
   assert.equal((await h.waitRun(failed)).reviewScore, 0);
   clock += 60000;
-  h.fake.setChatHandler((_, res) => answer(res, '大狗叫'));
+  h.fake.setProbeHandler(successfulProbes());
   await h.svc.tickSchedule();
   const cooldown = (await h.getState()).runs.find(r => r.source === 'cooldown');
   assert.equal((await h.waitRun(cooldown.id)).reviewScore, 60);
-  assert.equal(h.fake.chatCalls.at(-1).body.messages[0].content, '叮咚鸡');
+  assert.equal(cooldown.promptId, audioId);
 
-  h.fake.setChatHandler((_, res) => res.writeHead(429, { 'retry-after': '60' })
+  h.fake.setProbeHandler((_, res) => res.writeHead(429, { 'retry-after': '60' })
     .end(JSON.stringify({ error: { type: 'usage_limit_reached' } })));
-  const { runIds: [limited] } = await h.call('/api/runs', { ...base, promptId: 'ciallo-v1' });
+  const { runIds: [limited] } = await h.call('/api/runs', { ...base, promptId: audioId });
   assert.equal((await h.waitRun(limited)).failureKind, 'rate_limit');
-  await h.call('/api/config', { promptId: 'dingdong-v1', recovery: { enabled: true, modelId: base.modelId, effort: 'high' } });
+  await h.call('/api/config', { promptId: fingerprintId, recovery: { enabled: true, modelId: base.modelId, effort: 'high' } });
   clock += 60000;
-  h.fake.setChatHandler((_, res) => answer(res, 'Ciallo～(∠・ω< )⌒★'));
+  h.fake.setProbeHandler(successfulProbes());
   const { runIds: [recovery] } = await h.svc.tickRecovery();
   assert.equal((await h.waitRun(recovery)).reviewScore, 60);
-  assert.equal(h.fake.chatCalls.at(-1).body.reasoning_effort, 'high');
-  assert.equal(h.fake.chatCalls.at(-1).body.messages[0].content, 'Ciallo');
+  assert.equal(h.fake.state.probeCalls.at(-1).body.reasoning.effort, 'high');
+  assert.match(h.fake.state.probeCalls.at(-1).body.input[0].content[0].text, /糖果/);
 });
 
 test('run request pins the account and uses the chosen model, reasoning effort and frozen prompt', async (t) => {
