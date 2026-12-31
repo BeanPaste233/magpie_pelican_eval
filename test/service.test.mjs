@@ -92,7 +92,7 @@ test('manual and scheduled prompts are saved independently and queued prompts su
       const snapshot = await call('state');
       return snapshot.runs.every(r => r.status === 'done') ? snapshot : null;
     });
-    assert.equal(h.fake.state.probeCalls.length, 8);
+    assert.equal(h.fake.state.probeCalls.length, 5);
     assert.equal(state.runs.find(r => r.promptId === audioId).reviewScore, 60);
     assert.equal(state.runs.find(r => r.promptId === fingerprintId).reviewScore, 0);
     assert.ok(state.runs.every(r => r.reviewSource === 'joint'));

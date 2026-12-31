@@ -46,7 +46,7 @@ try {
   await checkPage.goto(joint.base);
   assert.equal(await checkPage.locator('h1').innerText(), '账号降级检测');
   await toggleSettings(checkPage);
-  assert.deepEqual(await checkPage.locator('#prompt-select option').allTextContents(), ['鹈鹕耗时', '音频 + 答题', 'Dubias + ModelTrace']);
+  assert.deepEqual(await checkPage.locator('#prompt-select option').allTextContents(), ['鹈鹕耗时', '音频 + 答题', 'Dubias 模型指纹']);
   await checkPage.selectOption('#prompt-select', audioId);
   await checkPage.selectOption('#schedule-prompt', fingerprintId);
   await saveSettings(checkPage);
@@ -54,7 +54,7 @@ try {
   await toggleSettings(checkPage);
   assert.equal(await checkPage.inputValue('#prompt-select'), audioId);
   assert.equal(await checkPage.inputValue('#schedule-prompt'), fingerprintId);
-  assert.match(await checkPage.innerText('#schedule-prompt-rule'), /6 次/);
+  assert.match(await checkPage.innerText('#schedule-prompt-rule'), /3 次/);
   await toggleSettings(checkPage);
   const retestJoint = firstCard(checkPage).getByRole('button', { name: '单账号复测' });
   await retestJoint.click();
@@ -70,11 +70,24 @@ try {
   await checkPage.selectOption('#prompt-select', fingerprintId);
   await saveSettings(checkPage);
   await retestJoint.click();
-  await firstCard(checkPage).locator('.outcome').filter({ hasText: '联合检测未通过' }).waitFor();
+  await firstCard(checkPage).locator('.outcome').filter({ hasText: 'Dubias 检测未通过' }).waitFor();
   await review(checkPage);
-  await checkPage.locator('#review-checks').filter({ hasText: 'ModelTrace' }).waitFor();
-  assert.match(await checkPage.innerText('#review-checks'), /Dubias/);
-  assert.equal(joint.fake.state.probeCalls.length, 8);
+  await checkPage.locator('#review-checks').filter({ hasText: 'Dubias' }).waitFor();
+  assert.equal(await checkPage.locator('#review-check-list li').count(), 1);
+  assert.equal(joint.fake.state.probeCalls.length, 5);
+  await checkPage.click('#review-close');
+  let attempts = 0;
+  joint.fake.setProbeHandler((call, res) => {
+    if (++attempts === 1) return successfulProbes()(call, res);
+    res.writeHead(401).end('PRIVATE_TOKEN');
+  });
+  await retestJoint.click();
+  await firstCard(checkPage).locator('.outcome').filter({ hasText: '鉴权' }).waitFor();
+  await firstCard(checkPage).getByRole('button', { name: '查看', exact: true }).first().click();
+  await checkPage.locator('#review-checks').filter({ hasText: 'Dubias 采样 2/3' }).waitFor();
+  assert.match(await checkPage.innerText('#review-checks'), /401/);
+  assert.equal(attempts, 2);
+  assert.ok(!(await checkPage.locator('body').textContent()).includes('PRIVATE_TOKEN'));
   await checkPage.setViewportSize({ width: 375, height: 800 });
   assert.ok(await checkPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await checkPage.close();

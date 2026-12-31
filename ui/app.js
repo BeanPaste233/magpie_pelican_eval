@@ -218,7 +218,9 @@ const pelicanPrompt = {
   id: 'pelican-original-v1', label: '鹈鹕耗时',
   rule: '耗时在合格范围内（含边界）自动评 60 分，按评分阈值判定调度。超出范围评 0 分并标记降智。',
 };
-const jointPromptIds = new Set(['audio-quiz-v1', 'dual-fingerprint-v1']);
+const dubiasId = 'dubias-v1';
+const oldDualId = 'dual-fingerprint-v1';
+const jointPromptIds = new Set(['audio-quiz-v1', dubiasId]);
 const legacyPromptIds = new Set(['dingdong-v1', 'ciallo-v1']);
 const retiredPrompt = {
   label: '已停用的历史短句', rule: '保留当时的评分和原始回答。',
@@ -232,12 +234,13 @@ function testPrompts() {
 function testPrompt(id) {
   if (!id) id = pelicanPrompt.id;
   if (legacyPromptIds.has(id)) return retiredPrompt;
+  if (id === oldDualId) return { label: '旧版双指纹', rule: '保留升级前的两项指纹结论和当时的判定。' };
   return testPrompts().find((prompt) => prompt.id === id)
     || (id === pelicanPrompt.id ? pelicanPrompt : { label: '未知检测方式' });
 }
 
 function isJointRun(run) {
-  return run.reviewSource === 'joint' || jointPromptIds.has(run.promptId);
+  return run.reviewSource === 'joint' || run.promptId === oldDualId || jointPromptIds.has(run.promptId);
 }
 
 function promptRule(prompt) {
@@ -919,9 +922,10 @@ function runAssessment(run) {
   if (isPelicanRun(run)) return timingAssessment(run);
   if (run.status !== 'done') return null;
   if (run.reviewSource === 'joint' && scored(run)) {
+    const method = run.promptId === dubiasId ? 'Dubias 检测' : '联合检测';
     return passed(run)
-      ? { tone: 'ok', label: '联合检测通过', reason: run.reviewReason }
-      : { tone: 'bad', label: '联合检测未通过', reason: run.reviewReason };
+      ? { tone: 'ok', label: method + '通过', reason: run.reviewReason }
+      : { tone: 'bad', label: method + '未通过', reason: run.reviewReason };
   }
   if (run.reviewSource === 'keyword') {
     return passed(run)
@@ -941,7 +945,7 @@ function progressText(run) {
   if (run.status !== 'running') return '';
   const p = run.progress;
   const elapsed = formatElapsed(Date.now() - (run.startedAt || run.createdAt || Date.now()));
-  if (isJointRun(run)) return `${p?.stage || '正在启动联合检测'} · 已用时 ${elapsed}`;
+  if (isJointRun(run)) return `${p?.stage || '正在启动检测'} · 已用时 ${elapsed}`;
   if (!p || !p.dispatchedAt) return `正在启动请求 · 已用时 ${elapsed}`;
   const route = p.route;
   const chars = p.contentChars || 0;
@@ -1258,7 +1262,7 @@ function renderReviewMetaSection() {
     add('评分耗时', formatDuration(scoreDuration(run)) + (run.queueMs == null && run.durationMs != null ? '（按总耗时）' : ''));
     add('耗时判定', assessment?.reason);
   } else if (assessment) {
-    const key = run.reviewSource === 'joint' ? '联合判定' : run.reviewSource === 'keyword' ? '关键词判定' : '人工评分';
+    const key = run.promptId === dubiasId && run.reviewSource === 'joint' ? '指纹判定' : run.reviewSource === 'joint' ? '联合判定' : run.reviewSource === 'keyword' ? '关键词判定' : '人工评分';
     add(key, [assessment.label, assessment.reason].filter(Boolean).join(' · '));
   }
   add('用量', usageText(run.usage));

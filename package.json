@@ -1,6 +1,6 @@
 {
   "name": "magpie-pelican-eval",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "type": "module",
   "description": "账号降级检测 · Rolling tests, automatic cooldown and recovery probes, score history and optional routing controls for ChatGPT subscriptions in Magpie.",
   "main": "./index.mjs",
@@ -54,8 +54,8 @@
     "permissions": [],
     "icon": "https://raw.githubusercontent.com/BeanPaste233/magpie_pelican_eval/main/page/icon.svg",
     "summary": {
-      "zh": "轮测 ChatGPT 订阅账号，支持音频与答题联合检测、Dubias 与 ModelTrace 双指纹检测及鹈鹕耗时测评。保留历史、人工复评和自动恢复。",
-      "en": "Check ChatGPT subscriptions with audio and reasoning tests, offline Dubias and ModelTrace fingerprints, or timed pelican drawings. Includes scheduling, history and recovery probes."
+      "zh": "轮测 ChatGPT 订阅账号，支持音频与答题联合检测、Dubias 模型指纹检测及鹈鹕耗时测评。保留历史、人工复评和自动恢复。",
+      "en": "Check ChatGPT subscriptions with audio and reasoning tests, offline Dubias fingerprints, or timed pelican drawings. Includes scheduling, history and recovery probes."
     }
   },
   "repository": {

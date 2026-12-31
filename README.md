@@ -1,8 +1,8 @@
 # 账号降级检测
 
-在 Magpie 里轮测多个 ChatGPT 订阅账号。可选音频与答题、Dubias 与 ModelTrace 双指纹、鹈鹕绘图耗时三种方式。账号卡片集中展示检测结果、历史趋势和复评入口。
+在 Magpie 里轮测多个 ChatGPT 订阅账号。可选音频与答题、Dubias 模型指纹、鹈鹕绘图耗时三种方式。账号卡片集中展示检测结果、历史趋势和复评入口。
 
-**Account Degradation Detection** is a Magpie plugin for audio and reasoning checks, offline model fingerprinting, and timed drawing tests. Existing installation identifiers and data paths are preserved.
+**Account Degradation Detection** is a Magpie plugin for audio and reasoning checks, offline Dubias fingerprinting, and timed drawing tests. Existing installation identifiers and data paths are preserved.
 
 | 浅色主题 | 深色主题 |
 | --- | --- |
@@ -23,15 +23,17 @@
 | --- | --- | --- |
 | 鹈鹕耗时 | 鹈鹕骑自行车 SVG 绘图题 | 完成且净耗时在设置范围内 |
 | 音频 + 答题 | 三位数字语音，听写通过后再发糖果题 | 同一账号、独立会话，两项均正确 |
-| Dubias + ModelTrace | 每套算法独立采集 3 组数字序列 | 两套首选型号都与目标相符，且各自库内概率均达到 95% |
+| Dubias 模型指纹 | 向同一账号发出 3 组独立数字采样请求 | 首选型号与目标相符，且库内概率达到 95% |
 
-两种联合检测都只产生一条结果。通过评 60 分，明确未通过评 0 分并按原设置处理降智、冷却和停调。耗时和评分阈值不参与联合判定，之后仍可人工复评。请求中断、限流、样本无效或结论不确定不计分。冷却和限额复测继承原检测方式。检测使用所选模型和思考等级，每个子请求单独建立会话。
+音频答题和指纹检测每轮各只产生一条结果。通过评 60 分，明确未通过评 0 分并按原设置处理降智、冷却和停调。耗时和评分阈值不参与这两种判定，之后仍可人工复评。请求中断、限流、样本无效或结论不确定不计分。冷却和限额复测继承原检测方式。检测使用所选模型和思考等级，每个子请求单独建立会话。
 
 **音频 + 答题**　参考 [vm2api 的联合检测](https://github.com/dofastted/vm2api/tree/d6952fce5d150333deb718f2fdd237af365e1064/crates/control-plane/vm2-monitors/src/openai_degraded)。插件用本地合成的普通话 WAV 听写 742，支持中英文数字和全角数字。听写通过后，要求模型基于可指定两种形状取数的糖果题给出最终答案 21。每轮最多 2 次请求。请选择支持音频的模型及支持 [Codex 音频转发](https://github.com/yetone/magpie/blob/c5d18c5fb4f808b0504abdbfb57c1d018c2d386d/internal/gateway/codex_audio.go) 的 Magpie。模型明确不支持，或听写失败且网关未声明音频能力时不计分。
 
-**双指纹**　每轮通常发出 6 次请求，按账号数和每账号次数累乘。两个评分器在本地运行，分别展示首选型号及其库内概率。两者都达到 95% 且指向同一个其他型号时判未通过。结果冲突、置信度不足、目标型号未被两库共同收录、采样重复或不完整时不计分。库内概率仅比较候选型号，不能证明上游真实身份，建议先小批量验证。
+**Dubias 模型指纹**　每账号每轮采样 3 次，按账号数和每账号次数累乘。插件使用随包附带的 [89 型号参考库](vendor/NOTICE.md) 在服务器上计算首选型号和库内概率。概率达到 95% 且首选为其他型号时判未通过。置信度不足、目标型号未收录、样本重复或不完整时不计分。库内概率只能比较候选型号，不能证明上游真实身份。
 
-内置 Dubias 89 型号库与扩展的 ModelTrace 20 型号库。后者使用原算法和原参考集，另用 Dubias 公开样本补充 GPT-6.1 Terra、6.2 Sol、6.2 Astra 和 6.3 Astra，两者部分参考数据重合。详见[版本与许可](vendor/NOTICE.md)。不向评分项目发送账号、密钥或回答。
+**远程部署与鉴权**　浏览器访问部署的 Magpie Web。插件在服务器端向 `MAGPIE_ADDR` 所指的 Magpie 网关发送 `POST /v1/responses`，默认 `127.0.0.1:3425` 指插件所在容器或主机。模型请求由 Magpie 按配置转发，参考库和评分过程不访问外部指纹服务。遇到 HTTP 401 时，本轮在出错的采样处停止且不计分。可按时间和账号在 Magpie 请求记录中检查网关鉴权及上游登录状态。不要分享访问令牌或完整请求头。
+
+**从 v0.11.0 升级**　手动设置、周期计划、排队任务和自动复测沿用原配置，旧双指纹方式自动改为 Dubias，已完成的报告和评分保留。
 
 **从 v0.10.0 升级**　已停用的短句题仅保留历史。手动选择恢复默认鹈鹕，原本使用短句题的周期计划会暂停，目标名单保留，请重新选题并启用。旧短句排队任务和限额自动复测取消，旧短句冷却到期后需手动复测。原有鹈鹕计划继续执行。
 
@@ -112,7 +114,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.11.0.tgz
+PKG=magpie-pelican-eval-0.12.0.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -171,7 +173,7 @@ magpie gateway-key admin KEY_ID local
 
 - 页面只展示当前 Magpie 账号清单中的账号。移除后，卡片、搜索、周期目标及队列统计同步隐藏，打开的复评窗口自动关闭。账号本地历史不会因此删除，同一标识重新加入时可再次查看。仅关闭调度的账号仍会显示。
 - 发出测试后，若 Magpie 通过 `GET /v1/magpie/concurrency` 报告当前测试会话在等待并发名额（`slot`）或每分钟额度（`rpm`），看板和卡片会显示相应阶段。只有本次测试的匹配阶段用于显示，旧版网关缺少该信息时仍显示路由或模型进度。仅在开启临时加额且满足条件时修改单个账号的上限。
-- 鹈鹕题请求本机网关 `POST /v1/chat/completions`。联合检测使用 `POST /v1/responses`，每次通过 `X-Magpie-Account` 固定账号并使用独立会话。只保存分项摘要，不保存数字采样原文和音频内容。
+- 鹈鹕题请求Magpie 网关 `POST /v1/chat/completions`。音频答题和指纹检测使用 `POST /v1/responses`，每次通过 `X-Magpie-Account` 固定账号并使用独立会话。只保存分项摘要，不保存数字采样原文和音频内容。
 - 评分保存与 Magpie 调度开关尝试分别返回结果。自动判定降智或人工应用降智时请求 `login/off`，仅在插件曾经关闭该账号时用 `login/on` 恢复；操作后重读账号状态确认开关是否生效。评分或开关失败会显示各自原因，可重试。
 - 时间门限按扣除可核实排队时间后的耗时判断，只评价状态为已完成的回答。自动判定写入普通评分字段，记录来源为 `timing`；人工重新评分后来源改为 `manual`，不会自动再覆盖。自动 0 分的降智状态不参与评分阈值重算；鹈鹕自动 60 分按阈值规则换算。联合判定的来源为 `joint`。
 - 自动恢复复测创建来源为 `recovery` 的任务，每个到期的限额账号仅创建 1 条。复测未出站前若账号已被手动测试恢复，该自动任务会取消；排队中的自动复测也可手动取消。测试结果会标注「自动复测」并照触发限额时使用的测评方式评分，记录来源保存在任务中。
@@ -202,7 +204,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.11.0.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.12.0.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)
