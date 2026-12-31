@@ -63,6 +63,9 @@ const view = {
   baseline: null,
   configSig: null,
   scheduleUnit: 'hours',
+  settingsPage: 'manual',
+  methodDrafts: [new Map(), new Map()],
+  savedMethods: [new Map(), new Map()],
 };
 
 function node(tag, cls, text) {
@@ -220,6 +223,12 @@ const pelicanPrompt = {
 };
 const dubiasId = 'dubias-v1';
 const oldDualId = 'dual-fingerprint-v1';
+const methodOptions = [
+  [dubiasId, 'Dubias 指纹', '核对模型身份', 'M4 9a8.5 8.5 0 0 1 16 0M8 4a8 8 0 0 1 8 0M3 13v2m3 3c1-3 0-5 1-8a5.4 5.4 0 0 1 10.5 1.8c0 3.5-.3 6-1.3 8.5M9 21c1-2.5 1.5-5 1.5-9a1.6 1.6 0 1 1 3.2 0c0 4.5-.5 7-1.4 10'],
+  ['audio-quiz-v1', '音频 + 答题', '听写与逻辑判断', 'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4'],
+  [pelicanPrompt.id, '鹈鹕耗时', '按绘图用时评分', 'M21 14a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM9 2h6m-3 0v3m0 9 4-4m2-3 2-2'],
+];
+const dubiasRule = '核对模型身份。达到判定条件时记录指纹结论，只有人工复评才会应用调度。证据不足时不计分。';
 const jointPromptIds = new Set(['audio-quiz-v1', dubiasId]);
 const legacyPromptIds = new Set(['dingdong-v1', 'ciallo-v1']);
 const retiredPrompt = {
@@ -228,7 +237,7 @@ const retiredPrompt = {
 
 function testPrompts() {
   const available = view.data?.testPrompts?.filter(({ id }) => id === pelicanPrompt.id || jointPromptIds.has(id));
-  return available?.length ? available : [pelicanPrompt];
+  return available?.length ? available.map(prompt => prompt.id === dubiasId ? { ...prompt, rule: dubiasRule } : prompt) : [pelicanPrompt];
 }
 
 function testPrompt(id) {
@@ -236,7 +245,8 @@ function testPrompt(id) {
   if (legacyPromptIds.has(id)) return retiredPrompt;
   if (id === oldDualId) return { label: '旧版双指纹', rule: '保留升级前的两项指纹结论和当时的判定。' };
   return testPrompts().find((prompt) => prompt.id === id)
-    || (id === pelicanPrompt.id ? pelicanPrompt : { label: '未知检测方式' });
+    || (id === dubiasId ? { id, label: 'Dubias 指纹', rule: dubiasRule }
+      : id === pelicanPrompt.id ? pelicanPrompt : { label: '未知检测方式' });
 }
 
 function isJointRun(run) {
@@ -283,10 +293,10 @@ function renderRecoveryInfo() {
   const models = collectModels();
   const parts = ['每个恢复账号自动测 1 次'];
   if (recovery.modelId) {
-    parts.push('模型：' + modelLabel(recovery.modelId, models));
+    parts.push('其他方式的模型：' + modelLabel(recovery.modelId, models));
     parts.push('思考等级：' + (recovery.effort || '默认'));
   } else {
-    parts.push('模型：自动沿用该账号最近一次测试');
+    parts.push('其他方式的模型：自动沿用该账号最近一次测试');
     parts.push('思考等级：同上次测试');
   }
   if (recovery.pendingCount) parts.push('等待 ' + recovery.pendingCount + ' 个账号');
@@ -332,6 +342,7 @@ function renderSchedule() {
   const badge = $('#schedule-status');
   badge.textContent = schedule.enabled ? '已启用' : '未启用';
   badge.className = 'pill ' + (schedule.enabled ? 'ok' : 'neutral');
+  $('#schedule-dot').hidden = !$('#schedule-enabled').checked;
   $('#schedule-next').textContent = schedule.enabled && schedule.nextRunAt ? `下次预计 ${formatTime(schedule.nextRunAt)}` : '';
   const summary = $('#schedule-summary');
   if (!schedule.targets.length || !schedule.modelId) {
@@ -345,7 +356,10 @@ function renderSchedule() {
       const found = account.models.find((m) => m.id === schedule.modelId);
       if (found?.name) { modelName = found.name; break; }
     }
-    summary.textContent = `已保存配置：每 ${formatInterval(schedule.intervalMinutes)} · ${names.length} 个账号（${names.join('、')}） · ${testPrompt(schedule.promptId).label} · ${modelName} / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
+    const fixed = schedule.promptId === dubiasId;
+    const shortList = names.length === 1 ? `（${names[0]}）` : '';
+    const options = fixed ? '' : ` / ${schedule.effort || '默认'} · 每账号 ${schedule.count} 次`;
+    summary.textContent = `每 ${formatInterval(schedule.intervalMinutes)} · ${names.length} 个账号${shortList} · ${testPrompt(schedule.promptId).label} · ${modelName}${options}`;
   }
   const notes = [];
   if (schedule.lastRunAt) notes.push(`上次触发 ${formatTime(schedule.lastRunAt)}`);
@@ -370,13 +384,16 @@ const unitFactors = { minutes: 1, hours: 60, days: 1440 };
 
 function manualSettings() {
   const { modelId, effort, count, promptId } = view.data;
-  return { modelId: modelId || collectModels().keys().next().value || '', effort, count, promptId: promptId || pelicanPrompt.id };
+  const models = collectModels();
+  const fallback = promptId === dubiasId ? defaultDubiasModel(models) : models.keys().next().value;
+  return { modelId: modelId || fallback || '', effort: promptId === dubiasId ? dubiasEffort() : effort,
+    count: promptId === dubiasId ? 1 : count, promptId: promptId || pelicanPrompt.id };
 }
 
 function mismatch(account, settings) {
   const model = account.models.find((m) => m.id === settings.modelId);
   if (!model) return account.models.length ? '不支持当前模型' : '暂无可用模型';
-  return settings.effort && !model.reasoningLevels.includes(settings.effort) ? '不支持当前思考等级' : '';
+  return settings.promptId !== dubiasId && settings.effort && !model.reasoningLevels.includes(settings.effort) ? '不支持当前思考等级' : '';
 }
 
 const pickers = [
@@ -390,9 +407,115 @@ const promptPickers = [
   ['#schedule-prompt', '#schedule-prompt-rule'],
 ];
 
-function renderPromptRule([select, help]) {
+const methodScopes = ['manual', 'schedule'];
+const methodCounts = ['#run-count', '#schedule-count'];
+
+function dubiasEffort() { return view.data.dubiasPreset?.effort || 'low'; }
+
+function defaultDubiasModel(models) {
+  const id = view.data.dubiasPreset?.defaultModel || 'gpt-6.3-astra';
+  const available = [...models.keys()];
+  return available.find(key => key === id)
+    || available.find(key => key.endsWith('/' + id))
+    || available[0] || '';
+}
+
+function methodSettings(index) {
+  const promptId = $(promptPickers[index][0]).value;
+  const settings = selectedModel(pickers[index]);
+  return { ...settings, promptId, effort: promptId === dubiasId ? dubiasEffort() : settings.effort,
+    count: promptId === dubiasId ? 1 : $(methodCounts[index]).valueAsNumber };
+}
+
+function showPelicanTiming() {
+  const index = view.settingsPage === 'schedule' ? 1 : 0;
+  const target = $('#' + methodScopes[index] + '-timing');
+  const timing = $('#pelican-timing');
+  if (timing.parentElement !== target) target.append(timing);
+  timing.hidden = $(promptPickers[index][0]).value !== pelicanPrompt.id;
+}
+
+function renderPreset(index) {
+  const [select, help] = promptPickers[index];
   const prompt = testPrompt($(select).value);
-  $(help).textContent = promptRule(prompt);
+  const fixed = prompt.id === dubiasId;
+  const scope = methodScopes[index];
+  const page = $('#settings-' + scope);
+  const details = $('#' + scope + '-preset');
+  const preset = view.data.dubiasPreset;
+  page.querySelectorAll('[data-flexible-method]').forEach(field => { field.hidden = fixed; });
+  $('#' + scope + '-methods').querySelectorAll('button').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.promptId === prompt.id));
+  });
+  details.hidden = !fixed || !preset;
+  $(help).textContent = fixed && preset
+    ? `使用 vm2api 预设 · 每账号采样 ${preset.samples} 次，异常时最多补采 ${preset.maxRetries} 次。`
+    : promptRule(prompt);
+  if (!details.hidden) {
+    const rules = [
+      ['思考等级', `${preset.effort}（固定）`],
+      ['采样与补采', `每账号每轮检测 1 次，串行采样 ${preset.samples} 组，每组要求 292–332 个整数。出现异常时对原组补采，整轮最多补采 ${preset.maxRetries} 次。`],
+      ['有效样本', '每组有效数字至少达到题目要求的 55%（向上取整），并须独立且完整。'],
+      ['并发', `同时检测 ${preset.concurrency} 个账号，仍受容量保护约束。`],
+      ['超时', `每次请求最多 ${preset.requestMs / 1000} 秒。收到响应头后连续 ${preset.idleMs / 1000} 秒没有新数据时，中止该次采样。`],
+      ['大小限制', `每次响应体最多 ${preset.maxBytes / 1024} KiB，最终文本最多 ${preset.maxChars.toLocaleString('zh-CN')} 个字符。`],
+      ['判定', `库内首选概率达到 ${Math.round(preset.confidence * 100)}% 时，匹配目标判为正常，指向其他 GPT 判为疑似降级。首选为非 GPT 或证据不足时无法判定。`],
+      ['调度', dubiasRule],
+    ];
+    details.querySelector('dl').replaceChildren(...rules.flatMap(([name, value]) => [node('dt', '', name), node('dd', '', value)]));
+  }
+  showPelicanTiming();
+}
+
+function fillModelPicker(index, selected, effort) {
+  const models = collectModels();
+  const picker = pickers[index];
+  const items = [...models.keys()].map(id => ({ value: id, label: modelLabel(id, models) }));
+  if (index < 2 && $(promptPickers[index][0]).value === dubiasId) selected ||= defaultDubiasModel(models);
+  if (index === 2) items.unshift({ value: '', label: '自动 · 沿用上次测试' });
+  if (selected && !items.some(item => item.value === selected)) items.push({ value: selected, label: selected + '（当前不可用）' });
+  const disabled = !items.length;
+  if (disabled) items.push({ value: '', label: '暂无可用模型' });
+  buildSelect($(picker[0]), items, selected, disabled);
+  fillEffort(picker, effort);
+}
+
+function captureMethod(index, id = $(promptPickers[index][0]).value) {
+  const { modelId, effort } = selectedModel(pickers[index]);
+  view.methodDrafts[index].set(id, { modelId, effort, count: $(methodCounts[index]).value });
+}
+
+function bindMethodChange(index, id) {
+  const select = $(promptPickers[index][0]);
+  const previous = select.dataset.activePrompt;
+  if (previous === id || ![...select.options].some(option => option.value === id)) return;
+  captureMethod(index, previous);
+  select.value = select.dataset.activePrompt = id;
+  const drafts = view.methodDrafts[index];
+  const draft = drafts.get(id) || (id !== dubiasId && previous !== dubiasId ? drafts.get(previous) : null);
+  fillModelPicker(index, draft?.modelId, id === dubiasId ? dubiasEffort() : draft?.effort);
+  $(methodCounts[index]).value = draft?.count ?? '1';
+  renderPreset(index);
+  if (index === 1) renderTargets(targetPins());
+  setDirty(true);
+}
+
+function buildMethodCards(index) {
+  const parent = $('#' + methodScopes[index] + '-methods');
+  const available = new Set(testPrompts().map(({ id }) => id));
+  parent.replaceChildren(...methodOptions.filter(([id]) => available.has(id)).map(([id, label, description, path]) => {
+    const button = makeButton('', 'method-card', () => bindMethodChange(index, id));
+    button.dataset.promptId = id;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('class', 'icon');
+    svg.setAttribute('aria-hidden', 'true');
+    const shape = document.createElementNS(svg.namespaceURI, 'path');
+    shape.setAttribute('d', path);
+    svg.append(shape);
+    button.append(svg, node('span', 'method-caption', description), node('strong', '', label));
+    return button;
+  }));
 }
 
 function fillEffort([model, effort], selected) {
@@ -412,32 +535,54 @@ function targetPins() {
   return [...document.querySelectorAll('#schedule-targets input:checked')].map((input) => input.value);
 }
 
+function matchingTargetInputs() {
+  return [...document.querySelectorAll('#schedule-targets label:not([hidden]) input:enabled')];
+}
+
 function updateTargetCount() {
-  const all = [...document.querySelectorAll('#schedule-targets input:enabled')];
-  $('#targets-count').textContent = `周期目标 · 已选 ${targetPins().length}`;
-  $('#targets-all').textContent = all.length && all.every((el) => el.checked) ? '取消全选' : '全选匹配目标';
+  const all = matchingTargetInputs();
+  const total = targetPins().length;
+  const { promptId, count } = methodSettings(1);
+  const preset = view.data.dubiasPreset;
+  const requests = promptId === dubiasId && preset
+    ? `常规 ${total * preset.samples} 次请求，最多 ${total * (preset.samples + preset.maxRetries)} 次`
+    : `最多 ${total * (count || 0) * (promptId === 'audio-quiz-v1' ? 2 : 1)} 次请求`;
+  $('#targets-count').textContent = `已选 ${total} 个 · ${requests}`;
+  $('#targets-all').textContent = all.length && all.every(el => el.checked) ? '取消全选匹配' : '全选匹配目标';
   $('#targets-all').disabled = !all.length;
+}
+
+function filterTargets() {
+  const query = $('#targets-search').value.trim().toLowerCase();
+  const labels = [...document.querySelectorAll('#schedule-targets label')];
+  for (const label of labels) label.hidden = !label.dataset.search.includes(query);
+  $('#targets-empty').hidden = labels.some(label => !label.hidden);
+  updateTargetCount();
 }
 
 function renderTargets(pins) {
   const selected = new Set(pins);
   const list = $('#schedule-targets');
-  const settings = selectedModel(pickers[1]);
+  const settings = methodSettings(1);
   list.replaceChildren();
   for (const account of view.data.accounts) {
     const { pin } = account;
+    const code = view.codes.get(pin);
     const label = node('label', 'check-line');
+    label.dataset.search = [pin, code, account.label, account.user, account.email].filter(Boolean).join(' ').toLowerCase();
     const cb = node('input');
     cb.type = 'checkbox';
     cb.value = pin;
     cb.checked = selected.has(pin);
     const reason = mismatch(account, settings);
     cb.disabled = Boolean(reason) && !cb.checked;
-    label.append(cb, node('span', '', (account?.label || pin) + (reason ? `（${reason}）` : '')));
+    label.append(cb, node('span', '', [code, account.label || pin].filter(Boolean).join(' · ') + (reason ? `（${reason}）` : '')));
     list.append(label);
   }
-  if (!view.data.accounts.length) list.append(node('span', 'help', '暂无可用账号'));
-  updateTargetCount();
+  const empty = node('span', 'help', view.data.accounts.length ? '没有匹配的账号' : '暂无可用账号');
+  empty.id = 'targets-empty';
+  list.append(empty);
+  filterTargets();
 }
 
 function syncCapacityControls() {
@@ -449,16 +594,19 @@ function syncCapacityControls() {
     : '不预留调度账号。排队任务可继续补位，测试期间可能暂时没有账号接单。';
 }
 
+function usesTimingSettings() {
+  return promptPickers.some(([select]) => $(select).value === pelicanPrompt.id);
+}
+
 function readConfig() {
-  const config = selectedModel(pickers[0]);
-  config.promptId = $('#prompt-select').value;
+  const config = methodSettings(0);
   for (const [key, id] of Object.entries(numberFields)) config[key] = $(id).valueAsNumber;
+  if (config.promptId === dubiasId) config.count = 1;
   for (const [key, id] of Object.entries(switches)) config[key] = $(id).checked;
   if (!config.capacityProtection) config.reservePercent = view.data.reservePercent;
   config.recovery = { enabled: $('#recovery-enabled').checked, ...selectedModel(pickers[2]) };
   config.schedule = {
-    enabled: $('#schedule-enabled').checked, ...selectedModel(pickers[1]), count: $('#schedule-count').valueAsNumber,
-    promptId: $('#schedule-prompt').value,
+    enabled: $('#schedule-enabled').checked, ...methodSettings(1),
     intervalMinutes: $('#schedule-interval').valueAsNumber * unitFactors[$('#schedule-unit').value], targets: targetPins(),
   };
   return config;
@@ -468,12 +616,23 @@ function readConfig() {
 // silently replace saved cycle targets or restart an unchanged periodic timer.
 function configChanges() {
   const patch = {};
-  for (const [key, value] of Object.entries(readConfig())) {
+  const config = readConfig();
+  for (const [key, value] of Object.entries(config)) {
     if (JSON.stringify(value) !== JSON.stringify(view.baseline[key])) patch[key] = value;
+  }
+  if (!usesTimingSettings()) {
+    for (const key of ['threshold', 'minSeconds', 'maxSeconds']) delete patch[key];
   }
   // The default model is implicit until an effort is chosen. Pin that model
   // with its effort so a provider change cannot detach the two settings.
-  if (patch.effort && !view.data.modelId && !patch.modelId) patch.modelId = view.baseline.modelId;
+  if (patch.effort && config.promptId !== dubiasId && !view.data.modelId && !patch.modelId) {
+    patch.modelId = view.baseline.modelId;
+  }
+  // On entry to Dubias an implicit model resolves to the preset default.
+  // Keep a different selection even if it matched the previous implicit model.
+  if (patch.promptId === dubiasId && !view.data.modelId && config.modelId && config.modelId !== defaultDubiasModel(collectModels())) {
+    patch.modelId = config.modelId;
+  }
   const adminKey = $('#admin-key').value.trim();
   if ($('#admin-clear').checked) patch.clearAdminKey = true;
   else if (adminKey) patch.adminKey = adminKey;
@@ -484,7 +643,8 @@ function setDirty(dirty) {
   view.dirty = dirty;
   $('#draft').hidden = !dirty;
   resetArmed($('#config-save'));
-  setInline($('#config-feedback'), '');
+  $('#config-save').disabled = $('#config-reset').disabled = !dirty;
+  setInline($('#config-feedback'), dirty ? '有未保存的更改' : '设置已同步');
 }
 
 function syncConfig(force = false) {
@@ -501,10 +661,9 @@ function syncConfig(force = false) {
   }
   const data = view.data;
   const { schedule, recovery } = data;
-  const models = collectModels();
   const settings = [manualSettings(), schedule, recovery];
   const sig = JSON.stringify([settings.map((s) => [s.modelId, s.effort, s.count, s.enabled, s.promptId]), testPrompts(),
-    schedule.targets, schedule.intervalMinutes, data.adminSource, data.adminConfigured,
+    schedule.targets, schedule.intervalMinutes, data.adminSource, data.adminConfigured, data.dubiasPreset,
     ...Object.keys({ ...numberFields, ...switches }).map((key) => data[key]),
     data.accounts.map((a) => [a.pin, a.label, a.models])]);
   if (!force && sig === view.configSig) return;
@@ -521,19 +680,20 @@ function syncConfig(force = false) {
   $('#schedule-count').value = schedule.count || 1;
   syncScheduleControls(schedule);
   const prompts = testPrompts().map(({ id, label }) => ({ value: id, label }));
-  promptPickers.forEach((picker, i) => {
-    buildSelect($(picker[0]), prompts, settings[i].promptId || pelicanPrompt.id);
-    renderPromptRule(picker);
+  view.methodDrafts = view.savedMethods.map(saved => new Map(saved));
+  promptPickers.forEach(([selector], i) => {
+    const select = $(selector);
+    buildSelect(select, prompts, settings[i].promptId || pelicanPrompt.id);
+    select.dataset.activePrompt = select.value;
+    if (i === 0) $(methodCounts[i]).value = settings[i].count;
+    fillModelPicker(i, settings[i].modelId, settings[i].effort);
+    captureMethod(i);
+    view.savedMethods[i].set(select.value, view.methodDrafts[i].get(select.value));
+    buildMethodCards(i);
+    renderPreset(i);
   });
-  pickers.forEach((picker, i) => {
-    const { modelId, effort } = settings[i];
-    const items = [...models.keys()].map((id) => ({ value: id, label: modelLabel(id, models) }));
-    if (i === 2) items.unshift({ value: '', label: '自动 · 沿用上次测试' });
-    if (modelId && !models.has(modelId)) items.push({ value: modelId, label: modelId + '（当前不可用）' });
-    if (!items.length) items.push({ value: '', label: '暂无可用模型' });
-    buildSelect($(picker[0]), items, modelId, !models.size && i !== 2);
-    fillEffort(picker, effort);
-  });
+  fillModelPicker(2, recovery.modelId, recovery.effort);
+  $('#schedule-dot').hidden = !schedule.enabled;
   renderTargets(schedule.targets);
   view.baseline = readConfig();
 }
@@ -544,43 +704,77 @@ function renderConfig() {
   $('#config-toggle').disabled = false;
   setText($('#admin-badge'), d.adminConfigured ? '管理密钥已配置' : '未配置密钥', 'pill ' + (d.adminConfigured ? 'ok' : 'warn'));
   setInline($('#admin-status'), !d.adminConfigured ? '仅评分，不联动账号开关' : d.adminSource === 'env' ? '来自环境变量' : '保存在本机');
+  const { schedule, dubiasPreset } = d;
+  const manualDetail = m.promptId === dubiasId ? '' : ` · ${m.effort || '默认'} × ${m.count}`;
   const parts = [
-    `${testPrompt(m.promptId).label} · ${m.modelId || '暂无模型'} · ${m.effort || '默认'} × ${m.count}`, `并发 ${d.concurrency}`,
-    `评分阈值 ${d.threshold} 分 · 鹈鹕耗时 ${d.minSeconds}–${d.maxSeconds} 秒`,
-    !d.rolling ? '滚动已关' : d.capacityProtection ? `滚动 · 保留 ${d.reservePercent}%` : '滚动 · 容量保护已关',
-    !d.boostConcurrency ? '临时加额已关' : !d.rolling ? '临时加额待启用滚动轮测'
-      : !d.adminConfigured ? '临时加额待配置管理密钥' : '满载时临时并发 +1',
-    d.cooldownEnabled ? `冷却 ${formatInterval(d.firstRetryMinutes)} / ${formatInterval(d.secondRetryMinutes)}` : '短冷却已关',
-    `连续 ${d.streakLimit} 次停调 ${d.suspensionDays} 天`,
-    d.recovery.enabled ? '限额恢复复测' : '限额复测已关',
-    d.schedule.enabled ? `周期 ${testPrompt(d.schedule.promptId).label} · ${formatInterval(d.schedule.intervalMinutes)} · ${d.schedule.targets.length} 个账号`
-      : d.schedule.lastError?.includes('停用') ? '旧周期题目已停用，请重新选择测试方式' : '周期未启用',
+    `手动 · ${testPrompt(m.promptId).label} · ${modelLabel(m.modelId, collectModels()) || '暂无模型'}${manualDetail}`,
+    schedule.enabled ? `周期 · ${formatInterval(schedule.intervalMinutes)} · ${schedule.targets.length} 个账号`
+      : schedule.lastError?.includes('停用') ? '旧周期题目已停用，请重新选择检测方式' : '周期未启用',
+    `并发 ${d.executionConcurrency ?? d.concurrency}`,
   ];
+  const preset = $('#queue-preset');
+  preset.hidden = !dubiasPreset;
+  preset.textContent = dubiasPreset ? `Dubias 同时检测 ${dubiasPreset.concurrency} 个账号。此栏并发用于音频答题和鹈鹕耗时。` : '';
+  $('#admin-detail').replaceChildren($('#admin-badge').cloneNode(true), $('#admin-status').cloneNode(true));
+  $('#admin-detail').querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
   $('#config-summary').replaceChildren(...parts.map((part) => node('span', '', part)));
   renderSchedule();
   renderRecoveryInfo();
   syncConfig();
 }
 
+function showSettingsPage(page) {
+  view.settingsPage = page;
+  for (const panel of document.querySelectorAll('[data-settings-page]')) panel.hidden = panel.dataset.settingsPage !== page;
+  for (const button of document.querySelectorAll('#settings-nav [data-page]')) {
+    if (button.dataset.page === page) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  showPelicanTiming();
+}
+
 function toggleConfig(open) {
   $('#config-fields').hidden = !open;
+  for (const id of ['#test-config', '#board', '#accounts', '#refresh']) $(id).hidden = open;
+  $('#settings-back').hidden = !open;
   $('#config-toggle').setAttribute('aria-expanded', String(open));
   resetArmed($('#config-save'));
+  if (open) showSettingsPage(view.settingsPage);
+  window.scrollTo(0, 0);
+  $(open ? '[data-settings-page]:not([hidden]) h2' : '#config-toggle').focus({ preventScroll: true });
+}
+
+function toggleTargets(open) {
+  $('#targets-fields').hidden = !open;
+  $('#targets-toggle').setAttribute('aria-expanded', String(open));
+  $('#targets-toggle').textContent = open ? '收起名单' : '选择账号';
 }
 
 async function saveConfig() {
   const button = $('#config-save');
   const feedback = $('#config-feedback');
   function invalid(message, input) {
+    if (input?.closest('#pelican-timing')) {
+      const index = $(promptPickers[0][0]).value !== pelicanPrompt.id && $(promptPickers[1][0]).value === pelicanPrompt.id ? 1 : 0;
+      showSettingsPage(methodScopes[index]);
+      $('#pelican-timing').hidden = false;
+    } else {
+      const page = input?.closest('[data-settings-page]');
+      if (page) showSettingsPage(page.dataset.settingsPage);
+    }
+    const details = input?.closest('details');
+    if (details) details.open = true;
+    if (input?.closest('#targets-fields')) toggleTargets(true);
     setInline(feedback, message, 'error');
     input?.focus();
   }
   for (const input of document.querySelectorAll('#config-fields input[type=number]')) {
-    if (input.disabled || input.validity.valid) continue;
+    if (input.disabled || input.validity.valid || input.closest('[data-flexible-method][hidden]')) continue;
+    if (input.closest('#pelican-timing') && !usesTimingSettings()) continue;
     const label = input.labels[0]?.textContent.trim() || '数值';
     return invalid(`${label}须为 ${input.min}–${input.max} 的整数。`, input);
   }
-  if ($('#min-seconds').valueAsNumber > $('#max-seconds').valueAsNumber) {
+  if (usesTimingSettings() && $('#min-seconds').valueAsNumber > $('#max-seconds').valueAsNumber) {
     return invalid('最长合格时间不能小于最短合格时间。', $('#max-seconds'));
   }
   const patch = configChanges();
@@ -590,7 +784,7 @@ async function saveConfig() {
     return;
   }
   if (patch.schedule?.enabled) {
-    if (!patch.schedule.targets.length) return invalid('请先勾选周期目标。', $('#targets-all'));
+    if (!patch.schedule.targets.length) return invalid('请先勾选周期目标。', $('#targets-search'));
     if (!patch.schedule.modelId) return invalid('请选择周期模型。', $('#schedule-model'));
     const targets = new Set(patch.schedule.targets);
     const unsupported = view.data.accounts.find((a) => targets.has(a.pin) && mismatch(a, patch.schedule));
@@ -607,6 +801,8 @@ async function saveConfig() {
   try {
     const result = await api('/api/config', patch);
     $('#admin-key').value = '';
+    promptPickers.forEach((_, i) => captureMethod(i));
+    view.savedMethods = view.methodDrafts.map(drafts => new Map(drafts));
     setDirty(false);
     view.configSig = null;
     view.signature = null;
@@ -615,18 +811,36 @@ async function saveConfig() {
       return;
     }
     const note = patch.threshold === undefined ? '' : ` 影响 ${result.changed} 个账号。`;
-    showNotice('设置已保存。' + note, 'info');
-    toggleConfig(false);
-    $('#config-toggle').focus();
+    setInline(feedback, '设置已保存。' + note, 'ok');
   } catch (error) { setInline(feedback, error.message, 'error'); }
   finally { $('#config-fields').inert = false; }
 }
 
 function bindConfig() {
-  $('#config-toggle').addEventListener('click', () => toggleConfig($('#config-fields').hidden));
+  $('#config-toggle').addEventListener('click', () => toggleConfig(true));
+  $('#settings-back').addEventListener('click', () => toggleConfig(false));
+  $('#settings-nav').addEventListener('click', event => {
+    const button = event.target.closest('[data-page]');
+    if (!button) return;
+    showSettingsPage(button.dataset.page);
+    window.scrollTo(0, 0);
+  });
   $('#config-save').addEventListener('click', saveConfig);
-  $('#config-reset').addEventListener('click', () => syncConfig(true));
-  $('#config-fields').addEventListener('input', () => setDirty(true));
+  $('#config-reset').addEventListener('click', () => {
+    syncConfig(true);
+    setInline($('#config-feedback'), '已放弃修改');
+  });
+  $('#config-fields').addEventListener('input', event => {
+    if (event.target !== $('#targets-search')) setDirty(true);
+  });
+  $('#schedule-enabled').addEventListener('change', event => { $('#schedule-dot').hidden = !event.target.checked; });
+  $('#schedule-count').addEventListener('input', updateTargetCount);
+  $('#targets-toggle').addEventListener('click', () => {
+    const open = $('#targets-fields').hidden;
+    toggleTargets(open);
+    if (open) $('#targets-search').focus({ preventScroll: true });
+  });
+  $('#targets-search').addEventListener('input', filterTargets);
   $('#capacity-protection').addEventListener('change', syncCapacityControls);
   $('#reserve-percent').addEventListener('input', syncCapacityControls);
   $('#admin-clear').addEventListener('change', (event) => {
@@ -640,7 +854,9 @@ function bindConfig() {
   for (const picker of pickers) {
     $(picker[0]).addEventListener('change', () => fillEffort(picker));
   }
-  for (const picker of promptPickers) $(picker[0]).addEventListener('change', () => renderPromptRule(picker));
+  promptPickers.forEach(([selector], i) => {
+    $(selector).addEventListener('change', event => bindMethodChange(i, event.target.value));
+  });
   $('#schedule-unit').addEventListener('change', (event) => {
     const input = $('#schedule-interval');
     const minutes = input.valueAsNumber * unitFactors[view.scheduleUnit];
@@ -652,7 +868,7 @@ function bindConfig() {
   $('#schedule-targets').addEventListener('change', (event) => {
     if (!event.target.checked) {
       const account = view.data.accounts.find((a) => a.pin === event.target.value);
-      event.target.disabled = !account || Boolean(mismatch(account, selectedModel(pickers[1])));
+      event.target.disabled = !account || Boolean(mismatch(account, methodSettings(1)));
     }
     updateTargetCount();
   });
@@ -661,9 +877,14 @@ function bindConfig() {
     setDirty(true);
   });
   $('#targets-all').addEventListener('click', () => {
-    const all = [...document.querySelectorAll('#schedule-targets input:enabled')];
-    const checked = !all.every((cb) => cb.checked);
-    renderTargets(checked ? view.data.accounts.filter((a) => !mismatch(a, selectedModel(pickers[1]))).map((a) => a.pin) : []);
+    const all = matchingTargetInputs();
+    const selected = new Set(targetPins());
+    const checked = !all.every(cb => cb.checked);
+    for (const cb of all) {
+      if (checked && !cb.checked) selected.add(cb.value);
+      if (!checked) selected.delete(cb.value);
+    }
+    renderTargets(selected);
     setDirty(true);
   });
 }
@@ -710,7 +931,6 @@ function groupAccounts() {
   const rows = [];
   for (const { account, records } of groups.values()) {
     const { pin } = account;
-    if (!view.codes.has(pin)) view.codes.set(pin, 'A' + String(view.codes.size + 1).padStart(2, '0'));
     const running = records.find((r) => r.status === 'running');
     const queued = records.filter((r) => r.status === 'queued');
     const state = rowState(account, running, queued.length, records);
@@ -743,7 +963,7 @@ function locateButton(row, label, cls, detail = '') {
 }
 
 function renderBoard() {
-  const { runs, batchId, concurrency, paused, queueReason, rolling, adminConfigured, capacityProtection, reservePercent } = view.data;
+  const { runs, batchId, concurrency, executionConcurrency, paused, queueReason, rolling, adminConfigured, capacityProtection, reservePercent } = view.data;
   const batch = batchId ? runs.filter((r) => r.batchId === batchId) : [];
   const total = view.data.batchSize;
   const complete = total - batch.filter(busy).length;
@@ -769,7 +989,7 @@ function renderBoard() {
     const { account, running, queued, state, code } = row;
     counts[state] = (counts[state] || 0) + 1;
     if (state === 'running') {
-      const line = node('div', 'running-row');
+      const line = node('div', 'running-row running-item' + (running?.promptId === dubiasId ? ' dubias-row' : ''));
       const boost = account.boostLimit != null && !account.boostError ? '并发 +1' : '';
       const locate = locateButton(row, code, 'running-account', boost);
       locate.append(node('span', '', [boost, account.label || row.pin].filter(Boolean).join(' · ')));
@@ -778,6 +998,12 @@ function renderBoard() {
         const stage = node('span', 'run-stage');
         stage.dataset.runId = running.id;
         line.append(stage, actionButton(running));
+        if (running.promptId === dubiasId) {
+          const detail = node('div', 'sample-detail');
+          detail.dataset.runId = running.id;
+          detail.append(node('span', 'run-wait'), node('span', 'run-clock'));
+          line.append(detail);
+        }
       } else line.append(node('span', 'run-stage', '正在同步账号开关'));
       active.append(line);
     } else if (state === 'passed' || state === 'pending') {
@@ -789,7 +1015,7 @@ function renderBoard() {
   }
   if (!active.childElementCount) active.append(node('p', 'lane-empty', paused ? '已暂停补位' : '暂无正在执行的测试'));
   if (!normal.childElementCount) normal.append(node('p', 'lane-empty', '暂无正常调度账号'));
-  $('#running-count').textContent = `${runs.filter((r) => r.status === 'running').length} / ${concurrency}`;
+  $('#running-count').textContent = `${runs.filter((r) => r.status === 'running').length} / ${executionConcurrency ?? concurrency}`;
   $('#queued-count').textContent = `排队 ${runs.filter((r) => r.status === 'queued').length} 项`;
   $('#normal-count').textContent = `${(counts.passed || 0) + (counts.pending || 0)} 个`;
   $('#normal-summary').textContent = `✓ 已通过 ${counts.passed || 0}　• 待测 ${counts.pending || 0}`;
@@ -838,7 +1064,7 @@ function updateStartButton() {
   $('#targets-import').disabled = !selected;
   $('#start-btn').disabled = view.creating || !selected;
   const off = view.rows.filter((row) => view.selectedPins.has(row.pin) && !row.account.on).length;
-  const total = selected * view.data.count;
+  const total = selected * manualSettings().count;
   const hint = selected ? `已选 ${selected} 个账号${off ? `（含 ${off} 个已关闭）` : ''}，共 ${total} 次测试`
     : matched.length ? `${matched.length} 个账号匹配当前配置` : '当前列表没有匹配的账号';
   $('#run-hint').textContent = `${hint}。按已保存的「${testPrompt(view.data.promptId).label}」方式执行，会消耗真实额度。`;
@@ -918,7 +1144,25 @@ function timingAssessment(run) {
   return { tone: 'ok', label: '耗时合格', reason: `耗时 ${actual}，在合格范围 ${min}–${max} 秒内；默认评 60 分。` };
 }
 
+function fingerprintResult(run) {
+  if (!run.fingerprint) return null;
+  const { status } = run.fingerprint;
+  if (status === 'normal') return { tone: 'ok', label: '指纹匹配', score: Math.max(60, view.data?.threshold ?? 60) };
+  if (status === 'suspected') return { tone: 'warn', label: '疑似降级', score: 0 };
+  return { tone: 'warn', label: '无法判定' };
+}
+
+function fingerprintHint(run) {
+  const fingerprint = fingerprintResult(run);
+  if (!fingerprint) return '';
+  if (run.status !== 'done') return '指纹证据不足，本次不计分。';
+  if (run.reviewSource === 'manual') return '已人工复评，调度按人工评分和最终状态应用。';
+  return `指纹结论只记录，不会更改调度。请通过人工复评确认后应用，建议 ${fingerprint.score} 分。`;
+}
+
 function runAssessment(run) {
+  const fingerprint = fingerprintResult(run);
+  if (fingerprint) return { ...fingerprint, reason: fingerprintHint(run) };
   if (isPelicanRun(run)) return timingAssessment(run);
   if (run.status !== 'done') return null;
   if (run.reviewSource === 'joint' && scored(run)) {
@@ -940,11 +1184,28 @@ function formatElapsed(ms) {
   return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
 }
 
+function dubiasProgress(run) {
+  const p = run.progress;
+  const now = Date.now();
+  const total = '本轮 ' + formatElapsed(now - (run.startedAt || run.createdAt || now));
+  const clock = p?.sampleStartedAt ? `本组 ${formatElapsed(now - p.sampleStartedAt)} · ${total}` : total;
+  const stage = p?.stage || '正在启动检测';
+  const phase = !p?.sampleStartedAt || stage === '正在保存检测结果' ? ''
+    : p.waitPhase === 'slot' ? '等待网关名额'
+    : p?.waitPhase === 'rpm' ? '等待每分钟请求额度'
+    : p?.contentChars > 0 ? `正在接收输出 · ${p.contentChars} 字符`
+    : p?.reasoningChars > 0 ? `模型思考中 · ${p.reasoningChars} 字符`
+    : p?.headersAt ? '等待模型输出'
+    : p?.dispatchedAt ? '等待首包' : '';
+  return { stage, phase, clock };
+}
+
 function progressText(run) {
   if (run.status === 'queued') return '等待执行';
   if (run.status !== 'running') return '';
   const p = run.progress;
   const elapsed = formatElapsed(Date.now() - (run.startedAt || run.createdAt || Date.now()));
+  if (run.promptId === dubiasId) return Object.values(dubiasProgress(run)).filter(Boolean).join(' · ');
   if (isJointRun(run)) return `${p?.stage || '正在启动检测'} · 已用时 ${elapsed}`;
   if (!p || !p.dispatchedAt) return `正在启动请求 · 已用时 ${elapsed}`;
   const route = p.route;
@@ -968,10 +1229,16 @@ function progressText(run) {
 
 function updateRunProgress() {
   const tasks = new Map(view.data.runs.filter(busy).map((run) => [run.id, run]));
-  for (const el of document.querySelectorAll('.run-progress, .run-stage')) {
+  for (const el of document.querySelectorAll('.run-progress, .run-stage, .sample-detail')) {
     const run = tasks.get(el.dataset.runId);
     if (!run) continue;
-    if (el.classList.contains('run-stage') && !isJointRun(run)) {
+    if (el.classList.contains('sample-detail')) {
+      const { phase, clock } = dubiasProgress(run);
+      el.querySelector('.run-wait').textContent = phase;
+      el.querySelector('.run-clock').textContent = clock;
+    } else if (el.classList.contains('run-stage') && run.promptId === dubiasId) {
+      el.textContent = dubiasProgress(run).stage;
+    } else if (el.classList.contains('run-stage') && !isJointRun(run)) {
       const p = run.progress;
       const phase = p?.route?.done ? '收尾中' : p?.contentChars ? '输出中' : p?.reasoningChars ? '思考中'
         : p?.waitPhase === 'slot' ? '等待并发名额' : p?.waitPhase === 'rpm' ? '等待每分钟额度' : '请求中';
@@ -995,7 +1262,7 @@ function actionButton(run) {
 function assessmentBadge(run) {
   const assessment = runAssessment(run);
   if (!assessment) return null;
-  const badge = node('span', 'pill ' + assessment.tone, assessment.label);
+  const badge = node('span', 'pill ' + assessment.tone + (run.fingerprint ? ' fingerprint-result' : ''), assessment.label);
   if (assessment.reason) badge.title = assessment.reason;
   return badge;
 }
@@ -1140,7 +1407,7 @@ function buildCard(row) {
   const assessment = latest && runAssessment(latest);
   const title = latest ? assessment?.label || statusName(latest) : account.score != null ? '上次评分' : '暂无成绩';
   const display = latest && scored(latest) ? latest.reviewScore : account.score;
-  topLine.append(node('strong', '', title));
+  topLine.append(node('strong', latest?.fingerprint ? 'fingerprint-result' : '', title));
   if (display != null) topLine.append(node('strong', 'score', `${latest && !scored(latest) ? '上次 ' : ''}${display} 分`));
   outcome.append(topLine);
   if (latest) {
@@ -1150,7 +1417,7 @@ function buildCard(row) {
     const detail = node('p', 'help', parts.filter(Boolean).join(' · '));
     detail.title = [promptRule(prompt), latest.reviewSource === 'keyword' && assessment?.reason].filter(Boolean).join(' ');
     outcome.append(detail);
-    if (latest.reviewSource === 'joint' && assessment?.reason) outcome.append(node('p', 'help', assessment.reason));
+    if ((latest.reviewSource === 'joint' || latest.fingerprint) && assessment?.reason) outcome.append(node('p', 'help', assessment.reason));
     if (latest.error && latest.failureKind !== 'rate_limit') outcome.append(node('p', 'help error-text', latest.error));
   }
   if (account.stateReason === 'restore' || account.stateReason === 'override') {
@@ -1248,7 +1515,7 @@ function renderReviewMetaSection() {
   add('思考等级', run.effort || '默认（未传）');
   const promptId = run.promptId || prompt.id;
   add('题面', promptId ? `${prompt.label}（${promptId}）` : prompt.label);
-  if (promptRule(prompt)) add('自动评分规则', promptRule(prompt));
+  if (promptRule(prompt)) add(run.fingerprint ? '指纹规则' : '自动评分规则', promptRule(prompt));
   add('状态', statusName(run));
   if (run.failureStatus) add('网关响应', `HTTP ${run.failureStatus}`);
   if (run.limitEvidence && run.status === 'failed') {
@@ -1261,6 +1528,16 @@ function renderReviewMetaSection() {
     add('Magpie 排队', run.queueMs == null ? '未报告' : formatDuration(run.queueMs));
     add('评分耗时', formatDuration(scoreDuration(run)) + (run.queueMs == null && run.durationMs != null ? '（按总耗时）' : ''));
     add('耗时判定', assessment?.reason);
+  } else if (run.fingerprint && assessment) {
+    const { model, probability, target, attempts, retries } = run.fingerprint;
+    add('指纹判定', assessment.label);
+    meta.lastElementChild.classList.add('fingerprint-result');
+    add('目标模型', target);
+    add('指纹首选', model);
+    add('指纹概率', Number.isFinite(probability) ? `${(probability * 100).toFixed(1)}%` : null);
+    add('采样次数', attempts);
+    add('补采次数', retries);
+    if (scored(run)) add('人工评分', `${run.reviewScore} 分`);
   } else if (assessment) {
     const key = run.promptId === dubiasId && run.reviewSource === 'joint' ? '指纹判定' : run.reviewSource === 'joint' ? '联合判定' : run.reviewSource === 'keyword' ? '关键词判定' : '人工评分';
     add(key, [assessment.label, assessment.reason].filter(Boolean).join(' · '));
@@ -1289,6 +1566,8 @@ function renderReviewStatus(run) {
   } else if (run.status === 'done') {
     if (run.reviewSource === 'manual') {
       message = '已人工复评。可修改分数和备注后再次保存。';
+    } else if (run.fingerprint) {
+      message = fingerprintHint(run);
     } else if (isPelicanRun(run)) {
       message = run.reviewSource === 'timing' && run.reviewScore === 0
         ? '耗时不在允许范围，已自动评 0 分、标记降智并尝试停止调度；你可以修改评分后人工重新应用。'
@@ -1357,10 +1636,11 @@ function renderReview() {
   updateReviewAccess();
   $('#score-feedback').textContent = '';
   if (run.status === 'done') {
-    const initial = run.reviewScore !== null && run.reviewScore !== undefined ? run.reviewScore : (view.data ? view.data.threshold : 60);
+    const initial = run.reviewScore ?? fingerprintResult(run)?.score ?? view.data?.threshold ?? 60;
     $('#score-range').value = String(initial);
     $('#score-number').value = String(initial);
-    $('#state-override').value = run.reviewOverride || '';
+    const zeroThreshold = run.fingerprint?.status === 'suspected' && !run.reviewSource && view.data?.threshold === 0;
+    $('#state-override').value = run.reviewOverride || (zeroThreshold ? 'degraded' : '');
     const account = view.data ? view.data.accounts.find((a) => a.pin === run.accountPin) : null;
     $('#score-note').value = usesFixedScore(run) ? '' : (run.reviewReason ?? (account?.scoreContext?.runId === run.id ? account.note : ''));
   }
@@ -1560,6 +1840,9 @@ async function loadState(version) {
     if (result.stale && view.data) throw new Error(result.syncError);
     const data = currentAccountView(result);
     view.data = data;
+    for (const { pin } of data.accounts) {
+      if (!view.codes.has(pin)) view.codes.set(pin, 'A' + String(view.codes.size + 1).padStart(2, '0'));
+    }
     for (const section of document.querySelectorAll('main > section')) section.inert = false;
     if (view.selectedRunId && !data.runs.some((r) => r.id === view.selectedRunId)) $('#review-panel').close();
     // Route and token updates only change progress text. Keep focus, scroll and

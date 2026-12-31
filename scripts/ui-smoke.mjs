@@ -6,7 +6,7 @@ import http from 'node:http';
 import { sampleAccounts } from '../test/helpers/fake-gateway.mjs';
 import { listenHTTP } from '../test/helpers/ports.mjs';
 import { makeHarness, waitFor } from '../test/helpers/harness.mjs';
-import { audioId, fingerprintId, successfulProbes } from '../test/helpers/probes.mjs';
+import { answerProbe, audioId, fingerprintId, samples, successfulProbes } from '../test/helpers/probes.mjs';
 import assert from 'node:assert/strict';
 
 const args = process.argv.slice(2);
@@ -17,10 +17,38 @@ const allowFastTimer = (h) => h.call('/api/config', { minSeconds: 0, maxSeconds:
 const acct = (state, pin) => state.accounts.find((a) => a.pin === pin);
 const cleanups = [];
 const t = { after: (fn) => cleanups.push(fn) };
-const toggleSettings = (p) => p.locator('#config-toggle').click();
+const category = (p, name) => p.locator(`#settings-nav [data-page=${name}]`);
+const settingsSection = (p, name) => category(p, name).click();
+async function openSettings(p, name = 'manual') {
+  await p.locator('#config-toggle').click();
+  await p.locator('#config-fields').waitFor();
+  await settingsSection(p, name);
+}
+async function closeSettings(p) {
+  await p.locator('#settings-back').click();
+  await p.locator('#config-fields').waitFor({ state: 'hidden' });
+}
+async function refreshSettings(p, name) {
+  await closeSettings(p);
+  await p.locator('#refresh').click();
+  await p.locator('#refresh:enabled').waitFor();
+  await openSettings(p, name);
+}
+const chooseMethod = (p, section, id) => p.locator(`#${section}-methods [data-prompt-id="${id}"]`).click();
+const openTargets = async (p) => {
+  const toggle = p.locator('#targets-toggle');
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+  await p.locator('#targets-search').waitFor();
+};
+const openRecoveryOptions = async (p) => {
+  const details = p.locator('#recovery-settings');
+  if (await details.getAttribute('open') === null) await details.locator('summary').click();
+};
 async function saveSettings(p) {
   await p.locator('#config-save').click();
-  await p.locator('#config-fields').waitFor({ state: 'hidden', timeout: 8000 });
+  await p.locator('#config-fields:not([inert])').waitFor();
+  await p.locator('#config-feedback').filter({ hasText: '设置已保存。' }).waitFor();
+  await closeSettings(p);
 }
 const firstCard = (p) => p.locator('#account-A01');
 const review = (p) => firstCard(p).getByRole('button', { name: '查看 / 复评' }).first().click();
@@ -39,23 +67,60 @@ try {
   await h.call('/api/config', { rolling: false, concurrency: 1 });
   browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
   const joint = await makeHarness(t, { runTimeoutMs: 30000 });
-  await joint.call('/api/config', { rolling: false });
+  for (const account of joint.fake.accounts.filter((account) => account.provider === 'codex')) {
+    account.models.push({ id: 'codex/gpt-6.3-astra', display_name: 'GPT-6.3 Astra', reasoning_levels: ['high'] });
+  }
+  await joint.call('/api/config', { rolling: false, concurrency: 1, effort: 'high', count: 1 });
   joint.fake.setProbeHandler(successfulProbes());
   const checkPage = await browser.newPage({ viewport: { width: 1000, height: 900 } });
   checkPage.setDefaultTimeout(15000);
   await checkPage.goto(joint.base);
   assert.equal(await checkPage.locator('h1').innerText(), '账号降级检测');
-  await toggleSettings(checkPage);
+  await openSettings(checkPage);
+  assert.deepEqual(await checkPage.locator('#settings-nav [data-page]').evaluateAll((tabs) => tabs.map((tab) => tab.dataset.page)),
+    ['manual', 'schedule', 'queue', 'retest', 'key']);
   assert.deepEqual(await checkPage.locator('#prompt-select option').allTextContents(), ['鹈鹕耗时', '音频 + 答题', 'Dubias 模型指纹']);
-  await checkPage.selectOption('#prompt-select', audioId);
-  await checkPage.selectOption('#schedule-prompt', fingerprintId);
-  await saveSettings(checkPage);
-  await checkPage.reload();
-  await toggleSettings(checkPage);
+  const methodPosts = configPosts(checkPage);
+  await checkPage.fill('#min-seconds', '');
+  await checkPage.fill('#threshold-input', '91');
+  await chooseMethod(checkPage, 'manual', audioId);
+  await checkPage.selectOption('#effort-select', 'high');
+  await settingsSection(checkPage, 'schedule');
+  await chooseMethod(checkPage, 'schedule', fingerprintId);
+  assert.equal(await checkPage.inputValue('#schedule-model'), 'codex/gpt-6.3-astra');
+  await checkPage.selectOption('#schedule-model', 'codex/gpt-5.5');
+  await settingsSection(checkPage, 'manual');
   assert.equal(await checkPage.inputValue('#prompt-select'), audioId);
+  await closeSettings(checkPage);
+  assert.notEqual((await joint.getState()).promptId, audioId);
+  await openSettings(checkPage, 'schedule');
+  assert.equal(await checkPage.inputValue('#schedule-model'), 'codex/gpt-5.5');
+  await saveSettings(checkPage);
+  const initialMethods = await joint.getState();
+  assert.equal(methodPosts.length, 1);
+  for (const field of ['minSeconds', 'maxSeconds', 'threshold']) assert.ok(!(field in methodPosts[0]));
+  assert.equal(initialMethods.threshold, 60);
+  assert.equal(initialMethods.promptId, audioId);
+  assert.equal(initialMethods.effort, 'high');
+  assert.equal(initialMethods.schedule.promptId, fingerprintId);
+  assert.equal(initialMethods.schedule.effort, 'low');
+  assert.equal(initialMethods.schedule.count, 1);
+  await checkPage.reload();
+  await openSettings(checkPage);
+  assert.equal(await checkPage.inputValue('#prompt-select'), audioId);
+  await settingsSection(checkPage, 'schedule');
   assert.equal(await checkPage.inputValue('#schedule-prompt'), fingerprintId);
-  assert.match(await checkPage.innerText('#schedule-prompt-rule'), /3 次/);
-  await toggleSettings(checkPage);
+  assert.equal(await checkPage.inputValue('#schedule-model'), 'codex/gpt-5.5');
+  assert.match(await checkPage.innerText('#schedule-prompt-rule'), /3\s*(组|次)/);
+  for (const width of [375, 320]) {
+    await checkPage.setViewportSize({ width, height: 800 });
+    for (const name of ['manual', 'schedule', 'queue', 'retest', 'key']) {
+      await settingsSection(checkPage, name);
+      assert.ok(await checkPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} overflow at ${width}px`);
+    }
+  }
+  await checkPage.setViewportSize({ width: 1000, height: 900 });
+  await closeSettings(checkPage);
   const retestJoint = firstCard(checkPage).getByRole('button', { name: '单账号复测' });
   await retestJoint.click();
   await firstCard(checkPage).locator('.outcome').filter({ hasText: '联合检测通过' }).waitFor();
@@ -66,15 +131,150 @@ try {
   assert.equal(await checkPage.locator('#review-preview').isVisible(), false);
   assert.ok(!('评分耗时' in await reviewDetails(checkPage)));
   await checkPage.click('#review-close');
-  await toggleSettings(checkPage);
-  await checkPage.selectOption('#prompt-select', fingerprintId);
+  await openSettings(checkPage);
+  await checkPage.fill('#run-count', '2');
+  await chooseMethod(checkPage, 'manual', fingerprintId);
+  assert.equal(await checkPage.inputValue('#model-select'), 'codex/gpt-6.3-astra');
+  for (const control of ['#run-count', '#effort-select']) {
+    assert.ok(!await checkPage.locator(control).isVisible() || await checkPage.locator(control).isDisabled(), `${control} is editable for Dubias`);
+  }
+  await checkPage.selectOption('#model-select', 'codex/gpt-5.5');
+  await chooseMethod(checkPage, 'manual', audioId);
+  assert.equal(await checkPage.inputValue('#run-count'), '2');
+  assert.equal(await checkPage.inputValue('#effort-select'), 'high');
+  await chooseMethod(checkPage, 'manual', fingerprintId);
+  assert.equal(await checkPage.inputValue('#model-select'), 'codex/gpt-5.5');
   await saveSettings(checkPage);
+
+  // Hold each response phase until the browser has observed it.
+  const allowReasoning = Promise.withResolvers();
+  const allowOutput = Promise.withResolvers();
+  const finishSample = Promise.withResolvers();
+  t.after(() => { allowReasoning.resolve(); allowOutput.resolve(); finishSample.resolve(); });
+  let sampleNumber = 0;
+  joint.fake.setProbeHandler(async ({ headers }, res) => {
+    const sample = samples[sampleNumber++];
+    if (sampleNumber > 1) return answerProbe(res, sample.text);
+    const send = (type, data) => res.write(`data: ${JSON.stringify({ type, ...data })}\n\n`);
+    const session = headers['x-magpie-session'];
+    joint.fake.state.active = [{ session, phase: 'slot' }];
+    await allowReasoning.promise;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    send('response.reasoning_summary_text.delta', { delta: '整理思路' });
+    await allowOutput.promise;
+    send('response.output_text.delta', { delta: sample.text });
+    await finishSample.promise;
+    send('response.completed', { response: { status: 'completed', output: [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: sample.text }] },
+    ] } });
+    res.end();
+  });
   await retestJoint.click();
-  await firstCard(checkPage).locator('.outcome').filter({ hasText: 'Dubias 检测未通过' }).waitFor();
+  // The first response has been dispatched but the gateway has not sent headers.
+  const runningSample = checkPage.locator('.running-item').filter({ hasText: 'Dubias 采样 1/3' });
+  const waitPhase = runningSample.locator('.run-wait');
+  await waitPhase.filter({ hasText: '等待网关名额' }).waitFor();
+  assert.equal((await joint.getState()).runs.find((run) => run.status === 'running').progress.waitPhase, 'slot');
+  joint.fake.state.active[0].phase = 'rpm';
+  await waitPhase.filter({ hasText: '等待每分钟请求额度' }).waitFor();
+  assert.equal((await joint.getState()).runs.find((run) => run.status === 'running').progress.waitPhase, 'rpm');
+  joint.fake.state.active = [];
+  await waitPhase.filter({ hasText: '等待首包' }).waitFor();
+  assert.match(await runningSample.locator('.run-clock').innerText(), /本组.*本轮/s);
+  const active = await joint.getState();
+  assert.equal(active.concurrency, 1);
+  assert.equal(active.executionConcurrency, 2);
+  assert.deepEqual(active.schedule, initialMethods.schedule);
+  assert.deepEqual(active.dubiasPreset, { effort: 'low', samples: 3, maxRetries: 2, concurrency: 2, confidence: 0.95,
+    idleMs: 75000, requestMs: 360000, maxBytes: 524288, maxChars: 16384, defaultModel: 'gpt-6.3-astra' });
+  const activeProbe = active.runs.find((run) => run.status === 'running');
+  assert.equal(activeProbe.progress.stage, 'Dubias 采样 1/3');
+  assert.equal(activeProbe.progress.sample, 1);
+  assert.equal(activeProbe.progress.retries, 0);
+  assert.ok(Number.isInteger(activeProbe.progress.sampleStartedAt));
+  assert.ok(Number.isInteger(activeProbe.progress.dispatchedAt));
+  assert.equal(activeProbe.progress.headersAt, null);
+  assert.equal(activeProbe.progress.receivedAt, null);
+  assert.equal(activeProbe.progress.reasoningChars, 0);
+  assert.equal(activeProbe.progress.contentChars, 0);
+  allowReasoning.resolve();
+  await waitPhase.filter({ hasText: '模型思考中' }).waitFor();
+  const thinking = (await joint.getState()).runs.find((run) => run.id === activeProbe.id).progress;
+  assert.ok(Number.isInteger(thinking.headersAt) && Number.isInteger(thinking.receivedAt));
+  assert.ok(thinking.reasoningChars > 0);
+  assert.equal(thinking.contentChars, 0);
+  allowOutput.resolve();
+  await waitPhase.filter({ hasText: '正在接收输出' }).waitFor();
+  const output = (await joint.getState()).runs.find((run) => run.id === activeProbe.id).progress;
+  assert.ok(output.contentChars > 0);
+  if (screenshots) await checkPage.screenshot({ path: '.test-tmp/ui-dubias-progress.png', fullPage: true });
+  finishSample.resolve();
+  await firstCard(checkPage).locator('.fingerprint-result').filter({ hasText: '疑似降级' }).waitFor();
+  const suspected = (await joint.getState()).runs.find((run) => run.id === activeProbe.id);
+  assert.equal(suspected.status, 'done');
+  assert.equal(suspected.fingerprint.status, 'suspected');
+  assert.equal(suspected.fingerprint.model, 'gpt-6.3-astra');
+  assert.equal(suspected.fingerprint.target, 'gpt-5.5');
+  assert.ok(suspected.fingerprint.probability >= 0.95 && suspected.fingerprint.probability <= 1);
+  assert.equal(suspected.fingerprint.attempts, 3);
+  assert.equal(suspected.fingerprint.retries, 0);
+  assert.equal(suspected.reviewScore, null);
+  assert.equal(suspected.reviewSource, null);
+  assert.equal(joint.fake.adminCalls.length, 0);
+  assert.equal(joint.fake.account('codex/acct-a').on, true);
   await review(checkPage);
   await checkPage.locator('#review-checks').filter({ hasText: 'Dubias' }).waitFor();
   assert.equal(await checkPage.locator('#review-check-list li').count(), 1);
   assert.equal(joint.fake.state.probeCalls.length, 5);
+  assert.ok(joint.fake.state.probeCalls.slice(2).every(({ body }) => body.reasoning?.effort === 'low'));
+  assert.match(await checkPage.locator('#review-panel').innerText(), /只记录|不会更改调度|不影响调度/);
+  assert.equal(await checkPage.inputValue('#score-number'), '0');
+  await checkPage.click('#score-save');
+  await checkPage.locator('#score-feedback').filter({ hasText: '评分已保存' }).waitFor();
+  const manuallyReviewed = (await joint.getState()).runs.find((run) => run.id === suspected.id);
+  assert.equal(manuallyReviewed.reviewSource, 'manual');
+  assert.equal(manuallyReviewed.reviewScore, 0);
+  assert.equal(joint.fake.account('codex/acct-a').on, false);
+  await checkPage.click('#review-close');
+
+  await openSettings(checkPage);
+  await checkPage.selectOption('#model-select', 'codex/gpt-6.3-astra');
+  await saveSettings(checkPage);
+  const finishRetry = Promise.withResolvers();
+  t.after(finishRetry.resolve);
+  const retryRequests = [];
+  joint.fake.setProbeHandler(async ({ body, headers }, res) => {
+    retryRequests.push({ challenge: body.input[0].content[0].text, session: headers['x-magpie-session'] });
+    switch (retryRequests.length) {
+      case 1: return answerProbe(res, samples[0].text);
+      case 2: return answerProbe(res, '42');
+      case 3:
+        await finishRetry.promise;
+        return answerProbe(res, samples[1].text);
+      default: return answerProbe(res, samples[2].text);
+    }
+  });
+  await retestJoint.click();
+  const retryStage = checkPage.locator('.running-item .run-stage').filter({ hasText: 'Dubias 采样 2/3 · 补采 1/2' });
+  await retryStage.waitFor();
+  assert.equal(retryRequests[1].challenge, retryRequests[2].challenge);
+  assert.notEqual(retryRequests[1].session, retryRequests[2].session);
+  finishRetry.resolve();
+  await firstCard(checkPage).locator('.fingerprint-result').filter({ hasText: '指纹匹配' }).waitFor();
+  const matched = (await joint.getState()).runs.find((run) => run.fingerprint?.status === 'normal');
+  assert.equal(matched.status, 'done');
+  assert.equal(matched.fingerprint.attempts, 4);
+  assert.equal(matched.fingerprint.retries, 1);
+  assert.equal(matched.reviewScore, null);
+  assert.equal(matched.reviewSource, null);
+  assert.deepEqual(joint.fake.adminCalls.map(({ action }) => action), ['off']);
+  await review(checkPage);
+  await checkPage.locator('#review-checks').filter({ hasText: 'Dubias' }).waitFor();
+  assert.match(await checkPage.locator('#review-status').innerText(), /建议 60 分/);
+  assert.equal(await checkPage.inputValue('#score-number'), '60');
+  await checkPage.click('#score-save');
+  await checkPage.locator('#score-feedback').filter({ hasText: '评分已保存' }).waitFor();
+  assert.equal(joint.fake.account('codex/acct-a').on, true);
   await checkPage.click('#review-close');
   let attempts = 0;
   joint.fake.setProbeHandler((call, res) => {
@@ -82,12 +282,25 @@ try {
     res.writeHead(401).end('PRIVATE_TOKEN');
   });
   await retestJoint.click();
-  await firstCard(checkPage).locator('.outcome').filter({ hasText: '鉴权' }).waitFor();
+  await firstCard(checkPage).locator('.fingerprint-result').filter({ hasText: '无法判定' }).waitFor();
   await firstCard(checkPage).getByRole('button', { name: '查看', exact: true }).first().click();
   await checkPage.locator('#review-checks').filter({ hasText: 'Dubias 采样 2/3' }).waitFor();
   assert.match(await checkPage.innerText('#review-checks'), /401/);
   assert.equal(attempts, 2);
+  const unknown = (await joint.getState()).runs.find((run) => run.fingerprint?.status === 'unknown');
+  assert.equal(unknown.status, 'failed');
+  assert.equal(unknown.reviewScore, null);
+  assert.equal(unknown.reviewSource, null);
+  assert.equal(await checkPage.locator('#score-form').isVisible(), false);
+  assert.deepEqual(joint.fake.adminCalls.map(({ action }) => action), ['off', 'on']);
   assert.ok(!(await checkPage.locator('body').textContent()).includes('PRIVATE_TOKEN'));
+  await checkPage.click('#review-close');
+  await firstCard(checkPage).locator('.history-toggle').click();
+  const legacyAudio = firstCard(checkPage).locator('.history-run').filter({ hasText: '联合检测通过' });
+  await legacyAudio.getByRole('button', { name: '查看 / 复评' }).click();
+  await checkPage.locator('#review-checks').filter({ hasText: '糖果题' }).waitFor();
+  assert.equal((await joint.getState()).runs.find((run) => run.promptId === audioId).reviewSource, 'joint');
+  await checkPage.click('#review-close');
   await checkPage.setViewportSize({ width: 375, height: 800 });
   assert.ok(await checkPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await checkPage.close();
@@ -99,9 +312,11 @@ try {
   page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
   await page.goto(h.base + '/?theme=light', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.querySelectorAll('#account-list input[type=checkbox]').length === 3);
-  assert.deepEqual(await page.locator('main h2').allTextContents(), ['测试配置', '账号轮测', '账号状态']);
-  assert.equal(await page.locator('form, #results, #runs-list').count(), 0);
-  assert.equal(await page.locator('#test-config button').filter({ hasText: '保存' }).count(), 1);
+  for (const heading of [/当前检测|测试配置/, /账号轮测|正在检测/, /账号状态/]) {
+    await page.getByRole('heading', { name: heading, level: 2 }).waitFor();
+  }
+  assert.equal(await page.locator('main form:visible, #results, #runs-list').count(), 0);
+  assert.equal(await page.locator('#config-save').isVisible(), false);
   assert.equal(await page.locator('#config-fields').isVisible(), false);
   assert.equal(await page.locator('#account-list').evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length), 3);
   assert.equal(await page.locator('#normal-list .pending').count(), 3);
@@ -110,10 +325,16 @@ try {
   await page.locator('.dispatch').first().click();
   assert.equal(await page.inputValue('#account-search'), '');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'account-A01');
-  await toggleSettings(page);
+  await openSettings(page);
   if (await page.locator('#model-select').isDisabled()) throw new Error('model selection requires an account');
+  await settingsSection(page, 'key');
   await page.locator('#admin-key').waitFor();
-  await toggleSettings(page);
+  await settingsSection(page, 'manual');
+  await chooseMethod(page, 'manual', fingerprintId);
+  assert.equal(await page.inputValue('#model-select'), 'codex/gpt-5.5');
+  await page.click('#config-reset');
+  await page.locator('#config-feedback').filter({ hasText: '已放弃修改' }).waitFor();
+  await closeSettings(page);
   const badge = await page.locator('#admin-badge').textContent();
   if (!badge.includes('已配置')) throw new Error('admin badge: ' + badge);
 
@@ -121,19 +342,18 @@ try {
   if (await checks.nth(2).isEnabled()) throw new Error('wrong provider allowed');
   await page.check('#select-all');
   if (await page.locator('#account-list input:checked').count() !== 2) throw new Error('matching selection failed');
-  await toggleSettings(page);
+  await openSettings(page);
   await page.selectOption('#effort-select', 'medium');
-  await page.click('#refresh');
-  await page.waitForFunction(() => !document.querySelector('#refresh').disabled);
+  await refreshSettings(page, 'manual');
   assert.equal(await page.inputValue('#effort-select'), 'medium');
   assert.equal((await h.getState()).effort, null);
   await saveSettings(page);
   if (await checks.nth(1).isEnabled() || await checks.nth(1).isChecked()) throw new Error('incompatible effort allowed');
-  await toggleSettings(page);
+  await openSettings(page);
   await page.selectOption('#model-select', 'chatgpt-api/gpt-5.5');
   await saveSettings(page);
   if (await checks.first().isChecked() || await checks.nth(2).isDisabled() || await page.isEnabled('#start-btn')) throw new Error('stale selection');
-  await toggleSettings(page);
+  await openSettings(page);
   await page.selectOption('#model-select', 'codex/gpt-5.5');
   const modelOptions = await page.locator('#model-select option').allTextContents();
   if (!modelOptions.some((x) => x.includes('codex/gpt-5.5'))) throw new Error('model options missing: ' + JSON.stringify(modelOptions));
@@ -196,7 +416,7 @@ try {
 
   await page.click('#review-close');
   await page.waitForSelector('#review-panel', { state: 'hidden' });
-  await toggleSettings(page);
+  await openSettings(page);
   await page.fill('#threshold-input', '');
   await page.click('#config-save');
   if (await page.getAttribute('#config-save', 'data-armed') === '1') throw new Error('empty threshold accepted');
@@ -220,14 +440,14 @@ try {
   await waitFor(async () => { const s = await h.getState(); return s.runs.length === 3 && s.runs.every((r) => r.status === 'done') && s.runs.filter((r) => r.reviewScore === 0).length === 2 && s.runs.some((r) => r.reviewScore === 90 && r.reviewSource === 'manual'); });
   await page.goto(h.base + '/?theme=dark');
   await page.waitForSelector('.account-item');
-  await toggleSettings(page);
+  await openSettings(page);
   for (const width of [1024, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 860 });
     if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('horizontal overflow at ' + width);
     assert.ok(await page.locator('.threshold-controls').evaluate((el) => el.clientHeight < 60));
     if (width === 390) await page.screenshot({ path: '.test-tmp/ui-mobile.png', fullPage: true });
   }
-  await toggleSettings(page);
+  await closeSettings(page);
   await review(page);
   await page.frameLocator('#review-preview').locator('svg circle').waitFor();
   if (await page.locator('#review-panel').evaluate((el) => el.scrollWidth > el.clientWidth)) throw new Error('mobile dialog overflow');
@@ -264,8 +484,9 @@ try {
   rosterPage.setDefaultTimeout(8000);
   await rosterPage.goto(roster.base);
   await firstCard(rosterPage).waitFor();
-  await toggleSettings(rosterPage);
+  await openSettings(rosterPage, 'queue');
   await rosterPage.fill('#concurrency-input', '4');
+  await closeSettings(rosterPage);
   await review(rosterPage);
   await rosterPage.locator('#review-panel').waitFor();
   const removed = roster.fake.accounts.splice(0, 1)[0];
@@ -275,10 +496,13 @@ try {
   assert.equal(await rosterPage.locator('#account-count').textContent(), '2');
   assert.equal(await rosterPage.locator('#account-A01').count(), 0);
   assert.equal(await rosterPage.locator('#account-A03').count(), 1); // manually Off still exists
+  await openSettings(rosterPage, 'schedule');
+  await openTargets(rosterPage);
   assert.equal(await rosterPage.locator('#schedule-targets input:checked').count(), 1);
   assert.equal(await rosterPage.locator('#schedule-targets input[value="codex/acct-a"]').count(), 0);
   assert.doesNotMatch(await rosterPage.locator('main').innerText(), /已移除|Codex A|codex\/acct-a|a@example[.]com/);
   assert.match(await rosterPage.locator('#batch-label').textContent(), /1 \/ 1/);
+  await settingsSection(rosterPage, 'queue');
   assert.equal(await rosterPage.inputValue('#concurrency-input'), '4');
   await saveSettings(rosterPage);
   assert.deepEqual((await roster.getState()).schedule.targets, bothPins);
@@ -299,15 +523,17 @@ try {
   await first.emulateMedia({ colorScheme: 'dark' });
   await first.locator('html[data-theme=dark]').waitFor({ timeout: 3000 });
   await first.locator('#admin-status').filter({ hasText: '仅评分' }).waitFor();
-  await toggleSettings(first);
-  await first.locator('#admin-key').waitFor({ timeout: 8000 });
-  await first.locator('#admin-fields summary').click();
+  await openSettings(first, 'key');
+  const keySummary = first.locator('#admin-fields summary');
+  if (await keySummary.count() && !await first.locator('#admin-key').isVisible()) await keySummary.click();
+  await first.locator('#admin-key').waitFor();
   if (await first.isEnabled('#start-btn') || await first.isEnabled('#model-select') || await first.isEnabled('#select-all')) throw new Error('empty state controls active');
   if (await first.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('key setup overflow');
   await first.fill('#admin-key', 'test-admin-key');
   await saveSettings(first);
   assert.equal((await empty.getState()).adminConfigured, true);
-  await toggleSettings(first);
+  await openSettings(first, 'key');
+  if (await keySummary.count() && !await first.locator('#admin-key').isVisible()) await keySummary.click();
   assert.equal(await first.inputValue('#admin-key'), '');
   await first.check('#admin-clear');
   await saveSettings(first);
@@ -352,7 +578,7 @@ try {
   }, theme);
   await expectTheme('dark', '#c2b3ff');
   await sandbox.locator('#select-all').check();
-  await toggleSettings(sandbox);
+  await openSettings(sandbox);
   await sandbox.locator('#run-count').fill('3');
   await pushTheme({ dark: false, wall: true, tokens: { accent: '#336699', pane: '#ffffffcc' } });
   await expectTheme('light', '#336699');
@@ -364,14 +590,14 @@ try {
   await sandbox.frameLocator('#review-preview').locator('svg circle').waitFor({ timeout: 8000 });
   await sandbox.locator('#score-note').fill('未保存的评分备注');
   await pushTheme({ dark: true });
-  await expectTheme('dark', '#a5b4fc');
+  await expectTheme('dark', '#60dbc4');
   if (await sandbox.locator('#score-note').inputValue() !== '未保存的评分备注') throw new Error('theme reset active review');
   // Only the hosting window may supply themes, never the model preview.
   await sandbox.frameLocator('#review-preview').locator('body').evaluate(() => {
     window.parent.postMessage({ magpie: 1, event: 'theme', data: { dark: false } }, '*');
   });
   await root.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-  await expectTheme('dark', '#a5b4fc');
+  await expectTheme('dark', '#60dbc4');
   // A sandbox without allow-forms blocks native form submits in real Magpie.
   // Saving must work from a script action and must apply the score to the gateway.
   await sandbox.locator('#score-number').fill('90');
@@ -394,8 +620,8 @@ try {
     window.hostTheme = { dark: false };
     document.querySelector('iframe').contentWindow.postMessage({ magpie: 1, event: 'visibility', data: { visible: true } }, '*');
   });
-  await expectTheme('light', '#4f46e5');
-  if (await sandbox.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor !== 'rgb(244, 244, 246)')) throw new Error('stale theme after returning');
+  await expectTheme('light', '#00776c');
+  if (await sandbox.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor !== 'rgb(240, 244, 246)')) throw new Error('stale theme after returning');
   await parent.close();
 
   // A reasoning model may think for a long time before its first visible token.
@@ -469,15 +695,19 @@ try {
   await parallelPage.goto(parallel.base + '/?theme=light');
   await parallelPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
   const posted = configPosts(parallelPage);
-  await toggleSettings(parallelPage);
+  await openSettings(parallelPage, 'queue');
   await parallelPage.fill('#concurrency-input', '2');
+  await parallelPage.uncheck('#rolling');
+  await settingsSection(parallelPage, 'manual');
   await parallelPage.fill('#min-seconds', '1');
   await parallelPage.fill('#max-seconds', '3');
-  await parallelPage.uncheck('#rolling');
   assert.equal(posted.length, 0);
   await saveSettings(parallelPage);
   assert.deepEqual(posted, [{ concurrency: 2, minSeconds: 1, maxSeconds: 3, rolling: false }]);
-  assert.match(await parallelPage.locator('#config-summary').textContent(), /1–3 秒/);
+  await openSettings(parallelPage);
+  assert.equal(await parallelPage.inputValue('#min-seconds'), '1');
+  assert.equal(await parallelPage.inputValue('#max-seconds'), '3');
+  await closeSettings(parallelPage);
   await parallelPage.check('#select-all');
   if (await parallelPage.locator('#account-list input:checked').count() !== 2) throw new Error('concurrency selection count');
   await parallelPage.click('#start-btn');
@@ -492,17 +722,16 @@ try {
   if (parallelState.minSeconds !== 1 || parallelState.maxSeconds !== 3) throw new Error('min/max limits not persisted');
   if (parallel.fake.adminCalls.length !== 0 || parallelState.runs.some((r) => r.reviewSource !== 'timing' || r.reviewScore !== 60)) throw new Error('passing durations should auto score 60');
   if (parallelState.accounts.filter((a) => a.score !== null).some((a) => a.score !== 60 || a.state !== 'schedulable' || !a.on)) throw new Error('passing durations should keep accounts schedulable');
-  await toggleSettings(parallelPage);
+  await openSettings(parallelPage);
   await parallelPage.fill('#min-seconds', '4');
   await parallelPage.click('#config-save');
   await parallelPage.locator('#config-feedback').filter({ hasText: '不能小于最短合格时间' }).waitFor();
   if ((await parallel.getState()).maxSeconds !== 3 || (await parallel.getState()).minSeconds !== 1) throw new Error('invalid min/max range was saved');
-  await parallelPage.click('#refresh');
-  await parallelPage.waitForFunction(() => !document.querySelector('#refresh').disabled);
+  await refreshSettings(parallelPage, 'manual');
   assert.equal(await parallelPage.inputValue('#min-seconds'), '4');
   await parallelPage.click('#config-reset');
   assert.equal(await parallelPage.inputValue('#min-seconds'), '1');
-  await toggleSettings(parallelPage);
+  await closeSettings(parallelPage);
   await parallelPage.screenshot({ path: '.test-tmp/ui-concurrency-timing.png' });
   await review(parallelPage);
   await parallelPage.locator('#review-panel').waitFor({ state: 'visible' });
@@ -523,13 +752,29 @@ try {
   const largePage = await browser.newPage();
   largePage.setDefaultTimeout(8000);
   await largePage.goto(large.base);
-  await toggleSettings(largePage);
+  await openSettings(largePage, 'schedule');
+  assert.equal(await largePage.getAttribute('#targets-toggle', 'aria-expanded'), 'false');
+  assert.equal(await largePage.locator('#targets-search').isVisible(), false);
+  assert.doesNotMatch(await largePage.innerText('#schedule-summary'), /Demo 15/);
+  await openTargets(largePage);
   assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 31);
+  await largePage.fill('#targets-search', 'user32@example.com');
+  assert.equal(await largePage.locator('#schedule-targets input:visible').count(), 1);
+  await largePage.fill('#targets-search', 'Demo 32');
+  assert.equal(await largePage.locator('#schedule-targets input:visible').count(), 1);
   await largePage.click('#targets-all');
+  assert.equal(await largePage.locator('#schedule-targets input:visible:checked').count(), 1);
+  await largePage.fill('#targets-search', '');
+  assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 32);
+  await largePage.click('#targets-all');
+  await largePage.click('#targets-toggle');
+  assert.equal(await largePage.locator('#targets-search').isVisible(), false);
+  await openTargets(largePage);
   assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 33);
   await saveSettings(largePage);
   await largePage.reload();
-  await toggleSettings(largePage);
+  await openSettings(largePage, 'schedule');
+  await openTargets(largePage);
   assert.equal(await largePage.locator('#schedule-targets input:checked').count(), 33);
   await largePage.fill('#schedule-count', '2');
   await saveSettings(largePage);
@@ -554,7 +799,7 @@ try {
   if (await scheduledPage.locator('#schedule-status').textContent() !== '未启用') throw new Error('schedule should default to off');
   if ((await scheduledPage.locator('#schedule-summary').textContent()).includes('每账号')) throw new Error('unconfigured schedule summary');
   const cyclePosts = configPosts(scheduledPage);
-  await toggleSettings(scheduledPage);
+  await openSettings(scheduledPage, 'schedule');
   await scheduledPage.check('#schedule-enabled');
   await scheduledPage.click('#config-save');
   await scheduledPage.locator('#config-feedback').filter({ hasText: '请先勾选周期目标' }).waitFor();
@@ -562,7 +807,10 @@ try {
   await scheduledPage.selectOption('#schedule-model', 'codex/gpt-5.5');
   await scheduledPage.selectOption('#schedule-effort', 'high');
   await scheduledPage.fill('#schedule-count', '2');
+  await closeSettings(scheduledPage);
   await scheduledPage.locator('label.account-check', { hasText: 'Codex A' }).locator('input').check();
+  await openSettings(scheduledPage, 'schedule');
+  await openTargets(scheduledPage);
   await scheduledPage.click('#targets-import');
   assert.equal(await scheduledPage.locator('#schedule-targets input:checked').count(), 1);
   await scheduledPage.fill('#schedule-interval', '1');
@@ -578,7 +826,7 @@ try {
   if (await scheduledPage.locator('#schedule-status').textContent() !== '已启用' || !(await scheduledPage.locator('#schedule-next').textContent()).includes('下次预计')) throw new Error('enabled schedule status missing');
   // Manual selections must not overwrite targets or reset the current timer.
   await scheduledPage.check('#select-all');
-  await toggleSettings(scheduledPage);
+  await openSettings(scheduledPage, 'queue');
   await scheduledPage.fill('#concurrency-input', '4');
   await saveSettings(scheduledPage);
   assert.deepEqual(cyclePosts.at(-1), { concurrency: 4 });
@@ -601,14 +849,14 @@ try {
   const scheduledMeta = await scheduledPage.locator('#review-meta').textContent();
   if (!scheduledMeta.includes('周期测试') || !scheduledMeta.includes('默认评 60 分')) throw new Error('review missing periodic source or automatic score reason');
   await scheduledPage.locator('#review-close').click();
-  await toggleSettings(scheduledPage);
+  await openSettings(scheduledPage, 'schedule');
   await scheduledPage.uncheck('#schedule-enabled');
   await saveSettings(scheduledPage);
   assert.equal(await scheduledPage.locator('#schedule-status').textContent(), '未启用');
   scheduleState = await scheduled.getState();
   if (scheduleState.schedule.nextRunAt !== null || scheduleState.runs.length !== 2 || scheduleState.runs.some((r) => r.status !== 'done')) throw new Error('disabling lost completed periodic results');
   // Switching to minutes converts the saved one hour to 60; one minute itself is accepted.
-  await toggleSettings(scheduledPage);
+  await openSettings(scheduledPage, 'schedule');
   await scheduledPage.selectOption('#schedule-unit', 'minutes');
   if (await scheduledPage.inputValue('#schedule-interval') !== '60') throw new Error('hour to minute conversion failed');
   await scheduledPage.fill('#schedule-interval', '1');
@@ -616,7 +864,7 @@ try {
   await saveSettings(scheduledPage);
   await waitFor(async () => { const s = await scheduled.getState(); return s.schedule.enabled && s.schedule.intervalMinutes === 1 && s.schedule.nextRunAt === scheduleClock.now + 60 * 1000; });
   await scheduledPage.waitForFunction(() => document.querySelector('#schedule-summary').textContent.includes('每 1 分钟'));
-  await toggleSettings(scheduledPage);
+  await openSettings(scheduledPage, 'schedule');
   await scheduledPage.uncheck('#schedule-enabled');
   await saveSettings(scheduledPage);
   await waitFor(async () => (await scheduled.getState()).schedule.enabled === false);
@@ -709,7 +957,8 @@ try {
   if (await recoveryPage.isChecked('#recovery-enabled') !== true) throw new Error('recovery testing should default to enabled');
   if (await recoveryPage.inputValue('#recovery-model') !== '' || !(await recoveryPage.isDisabled('#recovery-effort'))) throw new Error('default auto recovery should inherit last test settings');
   if (!(await recoveryPage.locator('#recovery-summary').textContent()).includes('每个恢复账号自动测 1 次')) throw new Error('missing recovery summary');
-  await toggleSettings(recoveryPage);
+  await openSettings(recoveryPage, 'retest');
+  await openRecoveryOptions(recoveryPage);
   await recoveryPage.selectOption('#recovery-model', 'codex/gpt-5.5');
   await recoveryPage.selectOption('#recovery-effort', 'low');
   await saveSettings(recoveryPage);
@@ -720,7 +969,7 @@ try {
   await recoveryPage.reload({ waitUntil: 'domcontentloaded' });
   await recoveryPage.waitForFunction(() => document.querySelectorAll('#account-list input').length === 3);
   await recoveryPage.waitForFunction(() => document.querySelector('#recovery-model')?.value === 'codex/gpt-5.5' && document.querySelector('#recovery-effort')?.value === 'low');
-  await toggleSettings(recoveryPage);
+  await openSettings(recoveryPage);
   await recoveryPage.selectOption('#model-select', 'codex/gpt-5.5');
   await recoveryPage.selectOption('#effort-select', 'high');
   await saveSettings(recoveryPage);
@@ -805,7 +1054,7 @@ try {
   });
   await queue.click('#refresh');
   await queue.locator('#queue-reason').filter({ hasText: '保留量' }).waitFor();
-  await toggleSettings(queue);
+  await openSettings(queue, 'queue');
   assert.ok(await queue.isChecked('#capacity-protection'));
   await queue.uncheck('#capacity-protection');
   assert.ok(await queue.isDisabled('#reserve-percent'));
@@ -816,8 +1065,8 @@ try {
   assert.equal((await rolling.waitRun(heldId)).reviewScore, 60);
   assert.equal(rolling.fake.chatCalls.length, 2);
   await queue.reload();
-  await queue.locator('#config-summary').filter({ hasText: '容量保护已关' }).waitFor();
-  await toggleSettings(queue);
+  await queue.locator('#config-toggle:enabled').waitFor();
+  await openSettings(queue, 'queue');
   assert.ok(await queue.isChecked('#rolling') && await queue.isChecked('#idle-first'));
   assert.ok(!await queue.isChecked('#capacity-protection') && await queue.isDisabled('#reserve-percent'));
   await queue.check('#capacity-protection');
@@ -854,19 +1103,20 @@ try {
   await boostPage.goto(boost.base);
   const boostCard = firstCard(boostPage);
   await boostCard.waitFor();
-  await toggleSettings(boostPage);
+  await openSettings(boostPage, 'queue');
   assert.equal(await boostPage.isChecked('#boost-concurrency'), false);
   assert.match(await boostPage.locator('#boost-help').innerText(), /滚动轮测.*管理密钥.*共享/);
   await boostPage.check('#boost-concurrency');
-  await boostPage.click('#refresh');
-  await boostPage.locator('#refresh:enabled').waitFor();
+  await refreshSettings(boostPage, 'queue');
   assert.ok(await boostPage.isChecked('#boost-concurrency'));
   assert.equal((await boost.getState()).boostConcurrency, false);
   assert.deepEqual(boostPosts, []);
   await saveSettings(boostPage);
   assert.deepEqual(boostPosts, [{ boostConcurrency: true }]);
   await boostPage.reload();
-  await boostPage.locator('#config-summary').filter({ hasText: '满载时临时并发 +1' }).waitFor();
+  await openSettings(boostPage, 'queue');
+  assert.equal(await boostPage.isChecked('#boost-concurrency'), true);
+  await closeSettings(boostPage);
   const runBoost = boostCard.getByRole('button', { name: '单账号复测' });
   await runBoost.click();
   await boostCard.locator('.facts').filter({ hasText: '临时并发 +1 · 上限 3' }).waitFor();
@@ -947,11 +1197,12 @@ try {
   const cooldown = await browser.newPage();
   cooldown.setDefaultTimeout(8000);
   await cooldown.goto(suspension.base);
-  await toggleSettings(cooldown);
+  await openSettings(cooldown, 'retest');
   await cooldown.fill('#first-retry', '7');
   await cooldown.fill('#second-retry', '15');
   await cooldown.fill('#streak-limit', '2');
   await cooldown.fill('#suspension-days', '4');
+  await settingsSection(cooldown, 'queue');
   await cooldown.fill('#reserve-percent', '0');
   await cooldown.uncheck('#idle-first');
   await saveSettings(cooldown);
@@ -973,7 +1224,7 @@ try {
   await cooldown.locator('#account-A01 input:enabled').waitFor();
   assert.ok(await retry.isEnabled());
   // Deactivating both optional probes must still leave the long probe armed.
-  await toggleSettings(cooldown);
+  await openSettings(cooldown, 'retest');
   await cooldown.fill('#streak-limit', '1');
   await cooldown.uncheck('#cooldown-enabled');
   await cooldown.uncheck('#recovery-enabled');
@@ -1022,15 +1273,17 @@ try {
     const buttonColor = await sub.evaluate(() => getComputedStyle(document.querySelector('#start-btn')).borderRadius);
     if (buttonColor !== '8px') throw new Error('relative CSS under prefix did not load: ' + buttonColor);
     if (badProxyRequests.length) throw new Error('requests escaped prefix: ' + badProxyRequests.join(', '));
-    await toggleSettings(sub);
+    await openSettings(sub);
     await sub.fill('#run-count', '4');
     let down = true;
     await sub.route('**/api/state', route => down ? route.abort() : route.continue());
+    await closeSettings(sub);
     await sub.click('#refresh');
     await sub.locator('#connection').filter({ hasText: '正在自动重试' }).waitFor({ timeout: 8000 });
     assert.equal(await sub.locator('#account-list input').count(), 3);
     down = false;
     await sub.locator('#connection').waitFor({ state: 'hidden', timeout: 8000 });
+    await openSettings(sub);
     assert.equal(await sub.inputValue('#run-count'), '4');
     let submissions = 0;
     await sub.route('**/api/config', async route => {

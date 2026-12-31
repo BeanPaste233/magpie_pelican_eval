@@ -7,6 +7,7 @@ import { correctAnswer, heardDigits } from '../lib/joint.mjs';
 import { fingerprintVerdict, fingerprintBank } from '../lib/fingerprints.mjs';
 import { normaliseState } from '../lib/store.mjs';
 import { requestProbe } from '../lib/probe.mjs';
+import { DUBIAS } from '../lib/prompt.mjs';
 
 const pin = 'codex/acct-a';
 const modelId = 'codex/gpt-6.3-astra';
@@ -84,14 +85,18 @@ test('wrong quiz, truncated SSE, transport limits and missing audio are differen
   assert.equal((await h.getState()).accounts[0].degradedStreak, 1);
 });
 
-test('Dubias identifies held-out Astra samples in three requests and produces one score', async t => {
+test('Dubias identifies held-out Astra samples in three requests and records a match without an automatic score', async t => {
   const h = await setup(t);
   h.fake.setProbeHandler(successfulProbes());
   const id = await create(h, fingerprintId);
   const run = await h.waitRun(id);
-  assert.equal(run.reviewScore, 60, run.error);
+  assert.equal(run.fingerprint.status, 'normal', run.error);
+  assert.equal(run.fingerprint.attempts, 3);
+  assert.equal(run.fingerprint.retries, 0);
+  assert.equal(run.reviewScore, null);
   assert.equal(run.usage.total, 21);
-  assert.equal(run.reviewState, 'schedulable');
+  assert.equal(run.reviewState, null);
+  assert.equal(h.fake.adminCalls.length, 0);
   assert.deepEqual(run.checks.map(c => c.label), ['Dubias']);
   assert.ok(run.checks.every(c => c.status === 'pass' && c.detail.includes('gpt-6.3-astra')));
   assert.equal(new Set(h.fake.state.probeCalls.map(c => c.headers['x-magpie-session'])).size, 3);
@@ -139,29 +144,31 @@ test('a final Dubias answer exceeding the sample limit remains unscored', async 
   assert.equal(run.status, 'failed');
   assert.match(run.error, /Dubias 采样回答过长/);
   assert.equal(run.reviewScore, null);
-  assert.equal(h.fake.state.probeCalls.length, 1);
+  assert.equal(h.fake.state.probeCalls.length, 3);
+  assert.equal(run.fingerprint.retries, 2);
   assert.equal(h.fake.adminCalls.length, 0);
 });
 
-test('Dubias completes a third sample over 4 MB of streamed events without replay or loss of usage', async t => {
+test('a stream over 512 KiB retries the third challenge alone with a new session', async t => {
   const h = await setup(t);
   const delta = 'data: ' + JSON.stringify({ type: 'response.reasoning_text.delta', delta: 'x'.repeat(1024) }) + '\r\n\r\n';
-  const padding = delta.repeat(5000);
-  assert.ok(Buffer.byteLength(padding) > 4_000_000);
+  const padding = delta.repeat(500);
+  assert.ok(Buffer.byteLength(padding) > DUBIAS.maxBytes);
   h.fake.setProbeHandler((_, res) => {
     const index = h.fake.state.probeCalls.length - 1;
-    if (index < 2) return answerProbe(res, samples[index].text);
+    if (index !== 2) return answerProbe(res, samples[Math.min(index, 2)].text);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write(padding);
-    const response = { status: 'completed', usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
-      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: samples[index].text }] }] };
-    res.end('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\r\n\r\n');
+    res.end(padding);
   });
   const run = await h.waitRun(await create(h, fingerprintId));
   assert.equal(run.status, 'done', run.error);
-  assert.equal(run.reviewScore, 60);
+  assert.equal(run.fingerprint.status, 'normal');
+  assert.equal(run.fingerprint.retries, 1);
   assert.equal(run.usage.total, 21);
-  assert.equal(h.fake.state.probeCalls.length, 3);
+  const calls = h.fake.state.probeCalls;
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[2].body, calls[3].body);
+  assert.equal(new Set(calls.map(c => c.headers['x-magpie-session'])).size, 4);
   assert.ok(!JSON.stringify(await h.call('/api/runs/' + run.id)).includes('x'.repeat(128)));
 });
 
@@ -226,7 +233,8 @@ test('low confidence, missing models, invalid samples and repeated responses abs
   assert.equal(fingerprintVerdict('a', { ...row('a'), used_outputs: 2 }), null);
   assert.equal(fingerprintVerdict('a', row('b', 0.94)), null);
   assert.equal(fingerprintVerdict('a', row('a', 0.95)), true);
-  assert.equal(fingerprintVerdict('a', row('b')), false);
+  assert.equal(fingerprintVerdict('gpt-a', row('gpt-b')), false);
+  assert.equal(fingerprintVerdict('gpt-a', row('claude-b')), null);
   const h = await setup(t);
   const unsupported = await h.waitRun(await create(h, fingerprintId, 'codex/gpt-6.1-sol'));
   assert.equal(unsupported.reviewScore, null);

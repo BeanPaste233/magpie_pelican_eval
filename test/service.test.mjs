@@ -94,8 +94,11 @@ test('manual and scheduled prompts are saved independently and queued prompts su
     });
     assert.equal(h.fake.state.probeCalls.length, 5);
     assert.equal(state.runs.find(r => r.promptId === audioId).reviewScore, 60);
-    assert.equal(state.runs.find(r => r.promptId === fingerprintId).reviewScore, 0);
-    assert.ok(state.runs.every(r => r.reviewSource === 'joint'));
+    const fingerprint = state.runs.find(r => r.promptId === fingerprintId);
+    assert.equal(fingerprint.fingerprint.status, 'suspected');
+    assert.equal(fingerprint.reviewScore, null);
+    assert.equal(fingerprint.effort, 'low');
+    assert.equal(acct(state, pin).score, 60);
   } finally { await svc.close(); }
 });
 
