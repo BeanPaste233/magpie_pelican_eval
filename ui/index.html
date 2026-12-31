@@ -127,10 +127,11 @@
         <div class="config-grid pairs">
           <label class="field"><span>首次复测（分钟）</span><input id="first-retry" type="number" min="1" max="525600" step="1" inputmode="numeric" required></label>
           <label class="field"><span>再次复测（分钟）</span><input id="second-retry" type="number" min="1" max="525600" step="1" inputmode="numeric" required></label>
-          <label class="field"><span>连续降智次数上限</span><input id="streak-limit" type="number" min="1" max="30" step="1" inputmode="numeric" required></label>
+          <label class="field"><span>手动补测次数 / 周期连续降智上限</span><input id="streak-limit" type="number" min="1" max="30" step="1" inputmode="numeric" required></label>
           <label class="field"><span>长期停调（天）</span><input id="suspension-days" type="number" min="1" max="365" step="1" inputmode="numeric" required></label>
         </div>
-        <p class="help">短冷却期间可提前复测。长期停调到期后复测一次。Dubias 只记录结论，恢复调度需人工确认。</p>
+        <p class="help">三种手动检测均从首次降智后开始计补测次数。第 2 次起使用再次复测间隔。沿用原方式和模型，复测通过可提前恢复，达到上限仍降智则长期停调，到期再测。</p>
+        <p class="help">周期音频答题和鹈鹕耗时按连续降智次数计算，包含初测。周期 Dubias 只记录结论。</p>
         <hr class="settings-divider">
         <div class="section-head"><div class="heading"><h3>限额恢复复测</h3><span id="recovery-status" class="pill"></span></div><label class="check-line switch"><input type="checkbox" id="recovery-enabled">自动复测</label></div>
         <details id="recovery-settings" class="details preset"><summary>其他方式的限额复测设置</summary>
@@ -139,7 +140,7 @@
           <label class="field"><span>思考等级</span><select id="recovery-effort"></select></label>
         </div>
         </details>
-        <p class="help">Dubias 始终沿用原模型和固定参数。仅在上游明确提示用量受限时复测。优先采用重置或重试时间，未提供时约 15 分钟后检查。普通 429、排队和并发限制不触发限额复测。</p>
+        <p class="help">降智补测遇到限额时沿用原检测方式和模型。Dubias 使用固定参数。仅在上游明确提示用量受限时复测。优先采用重置或重试时间，未提供时约 15 分钟后检查。普通 429、排队和并发限制不触发限额复测。</p>
         <p id="recovery-summary" class="schedule-summary"></p>
         <p id="recovery-last" class="help"></p>
       </section>

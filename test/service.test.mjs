@@ -1282,7 +1282,8 @@ test('a queued periodic run is skipped when its account becomes rate-limited bef
     const s = await h.getState();
     const b = s.runs.find((r) => r.accountPin === 'codex/acct-b' && r.source === 'manual');
     const a = s.runs.find((r) => r.id === scheduledA.id);
-    return b.status === 'failed' && b.failureKind === 'rate_limit' && a.status === 'running' ? s : null;
+    // A worker becomes running before its request reaches the fake gateway.
+    return b.status === 'failed' && b.failureKind === 'rate_limit' && a.status === 'running' && heldA.length === 2 ? s : null;
   });
   assert.equal(acct(state, 'codex/acct-b').rateLimited, true);
   assert.equal(h.fake.chatCalls.length, 3);

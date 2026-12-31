@@ -1,6 +1,6 @@
 {
   "name": "magpie-pelican-eval",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "type": "module",
   "description": "账号降级检测 · Rolling tests, automatic cooldown and recovery probes, score history and optional routing controls for ChatGPT subscriptions in Magpie.",
   "main": "./index.mjs",

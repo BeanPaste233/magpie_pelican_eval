@@ -85,6 +85,47 @@ test('wrong quiz, truncated SSE, transport limits and missing audio are differen
   assert.equal((await h.getState()).accounts[0].degradedStreak, 1);
 });
 
+test('manual audio failures get three full retests on the original model, then recover on expiry', async t => {
+  let clock = Date.now();
+  const h = await setup(t, { now: () => clock });
+  h.fake.setProbeHandler(({ body }, res) => answerProbe(res, body.input[0].content.length === 2 ? '742' : '22'));
+  const first = await h.waitRun(await create(h, audioId));
+  assert.equal(first.reviewScore, 0);
+  // Changing manual defaults must not alter an existing retest.
+  await h.call('/api/config', { promptId: fingerprintId, modelId: 'codex/gpt-5.5' });
+  for (const [completed, minutes] of [[0, 30], [1, 120], [2, 120], [3, 2880]]) {
+    const account = (await h.getState()).accounts[0];
+    assert.deepEqual([account.on, account.manualRetests, account.degradedStreak], [false, completed, completed + 1]);
+    assert.equal(account.retestAt, clock + minutes * 60000);
+    assert.equal(account.suspendedUntil, completed === 3 ? account.retestAt : null);
+    if (completed === 3) h.fake.setProbeHandler(successfulProbes());
+    clock = account.retestAt;
+    assert.equal((await h.svc.tickSchedule()).cooldown, 1);
+    const next = (await h.getState()).runs.find(r => r.source === 'cooldown' && r.createdAt === clock);
+    const run = await h.waitRun(next.id);
+    assert.deepEqual([run.promptId, run.model, run.effort], [audioId, modelId, 'low']);
+    assert.equal(run.reviewScore, completed === 3 ? 60 : 0);
+  }
+  const account = (await h.getState()).accounts[0];
+  assert.deepEqual([account.on, account.manualRetests, account.retestAt, account.suspendedUntil], [true, null, null, null]);
+  assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off', 'on']);
+  assert.equal(h.fake.state.probeCalls.length, 10);
+});
+
+test('scheduled audio still counts the first verdict toward its own threshold', async t => {
+  let clock = Date.now();
+  const h = await setup(t, { now: () => clock });
+  await h.call('/api/config', { streakLimit: 1, schedule: { enabled: true, intervalMinutes: 1, targets: [pin],
+    modelId, promptId: audioId, count: 1, effort: 'low' } });
+  h.fake.setProbeHandler(({ body }, res) => answerProbe(res, body.input[0].content.length === 2 ? '742' : '22'));
+  clock += 60000;
+  assert.equal((await h.svc.tickSchedule()).created, 1);
+  const run = await h.waitRun((await h.getState()).runs[0].id);
+  assert.equal(run.source, 'schedule');
+  const a = (await h.getState()).accounts[0];
+  assert.deepEqual([a.manualRetests, a.degradedStreak, a.suspendedUntil], [null, 1, clock + 2 * 86400000]);
+});
+
 test('Dubias identifies held-out Astra samples in three requests and records a match without an automatic score', async t => {
   const h = await setup(t);
   h.fake.setProbeHandler(successfulProbes());

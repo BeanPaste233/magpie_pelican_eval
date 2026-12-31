@@ -4,6 +4,7 @@ import { makeHarness, waitFor } from './helpers/harness.mjs';
 import { sampleAccounts } from './helpers/fake-gateway.mjs';
 import { answerProbe, fingerprintId, samples, successfulProbes } from './helpers/probes.mjs';
 import { DUBIAS } from '../lib/prompt.mjs';
+import { fingerprintBank } from '../lib/fingerprints.mjs';
 import { requestProbe, SampleError } from '../lib/probe.mjs';
 import { normaliseState } from '../lib/store.mjs';
 
@@ -60,8 +61,11 @@ test('the two retries are shared across groups, not reset after each good sample
   assert.deepEqual(calls[0].body, calls[1].body);
   assert.deepEqual(calls[2].body, calls[3].body);
   assert.ok(calls.every(c => c.body.reasoning.effort === 'low'));
-  assert.equal(result.reviewScore, null);
-  assert.equal((await h.getState()).accounts[0].state, 'schedulable');
+  assert.equal(result.reviewScore, 0);
+  const a = (await h.getState()).accounts[0];
+  assert.deepEqual([a.state, a.on, a.manualRetests], ['degraded', true, 0]);
+  assert.ok(a.retestAt && a.gate.applyError);
+  assert.equal(h.fake.adminCalls.length, 0);
 });
 
 test('throttle and quota failures stop immediately, recovery retains the original fingerprint model', async t => {
@@ -85,31 +89,150 @@ test('throttle and quota failures stop immediately, recovery retains the origina
   assert.equal((await h.getState()).accounts[0].rateLimited, false);
 });
 
-test('a suspected downgrade cannot close an account before an operator applies it', async t => {
+test('manual mismatch holds immediately, then three independent retests precede long suspension', async t => {
+  let clock = Date.now();
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
+  await h.call('/api/config', { threshold: 0, capacityProtection: false, rolling: true });
+  h.fake.setProbeHandler(successfulProbes());
+  const id = await create(h);
+  const first = await h.waitRun(id);
+  assert.equal(first.fingerprint.status, 'suspected');
+  assert.deepEqual([first.reviewSource, first.reviewState, first.reviewScore], ['joint', 'degraded', 0]);
+  assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off']);
+  const account = async () => (await h.getState()).accounts.find(a => a.pin === pin);
+  assert.equal((await account()).gate.ownedOff, true);
+  for (const [index, minutes] of [[0, 30], [1, 120], [2, 120]]) {
+    const a = await account();
+    assert.deepEqual([a.on, a.state, a.score, a.suspendedUntil], [false, 'degraded', 0, null]);
+    assert.equal(a.degradedStreak, index + 1);
+    assert.equal(a.manualRetests, index);
+    assert.equal(a.retestAt, clock + minutes * 60000);
+    clock = a.retestAt - 1;
+    assert.equal((await h.svc.tickSchedule()).cooldown, 0);
+    clock++;
+    h.fake.setProbeHandler(successfulProbes());
+    assert.equal((await h.svc.tickSchedule()).cooldown, 1);
+    assert.equal((await h.svc.tickSchedule()).cooldown, 0);
+    const next = (await h.getState()).runs.find(r => r.source === 'cooldown' && r.createdAt === clock);
+    const run = await h.waitRun(next.id);
+    assert.deepEqual([run.model, run.effort, run.reviewScore], [modelId, 'low', 0]);
+  }
+  const until = clock + 2 * 86400000;
+  const a = await account();
+  assert.deepEqual([a.manualRetests, a.degradedStreak, a.suspendedUntil, a.retestAt], [3, 4, until, until]);
+  assert.equal(h.fake.state.probeCalls.length, 12);
+  assert.equal((await h.request('/api/runs', request)).status, 409);
+  h.fake.setProbeHandler(successfulProbes());
+  clock = until;
+  assert.equal((await h.svc.tickSchedule()).cooldown, 1);
+  const expiry = (await h.getState()).runs.find(r => r.createdAt === until);
+  assert.equal((await h.waitRun(expiry.id)).reviewScore, 0);
+  assert.equal((await account()).suspendedUntil, clock + 2 * 86400000);
+  assert.equal((await account()).manualRetests, 3);
+  assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off']);
+});
+
+test('the same model can recover early or after suspension, without enabling a user-disabled account', async t => {
+  let clock = Date.now();
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
+  await h.call('/api/config', { rolling: false, firstRetryMinutes: 1, streakLimit: 1, suspensionDays: 4, threshold: 95 });
+  const engine = await fingerprintBank();
+  const originalScore = engine.score;
+  const probe = async (matches, auto) => {
+    h.fake.setProbeHandler(successfulProbes());
+    // The holdout set contains only Astra. Simulate a confident 5.5 recovery.
+    if (matches) engine.score = () => ({ prediction: 'gpt-5.5', probability: 0.99, used_outputs: 3 });
+    try {
+      if (!auto) return await h.waitRun(await create(h));
+      assert.equal((await h.svc.tickSchedule()).cooldown, 1);
+      const next = (await h.getState()).runs.find(r => r.createdAt === clock && r.source === 'cooldown');
+      return await h.waitRun(next.id);
+    } finally { engine.score = originalScore; }
+  };
+  const first = await probe(false, false);
+  await h.call('/api/scores', { runId: first.id, score: 0 });
+  assert.equal((await h.getState()).accounts[0].manualRetests, 0);
+  clock += 60000;
+  const matched = await probe(true, true);
+  assert.deepEqual([matched.reviewScore, matched.reviewState], [60, 'schedulable']);
+  const restored = (await h.getState()).accounts[0];
+  assert.deepEqual([restored.on, restored.degradedStreak, restored.manualRetests, restored.retestAt], [true, 0, null, null]);
+  h.fake.setOn(pin, false);
+  await probe(false, false);
+  clock += 60000;
+  await probe(false, true);
+  clock += 4 * 86400000;
+  assert.equal((await h.getState()).accounts[0].suspendedUntil, clock);
+  assert.equal((await probe(true, true)).reviewScore, 60);
+  const off = (await h.getState()).accounts[0];
+  assert.deepEqual([off.on, off.state, off.suspendedUntil, off.retestAt], [false, 'schedulable', null, null]);
+  assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off', 'on']);
+});
+
+test('inconclusive retests do not increment the counter and a manual correction stops retesting', async t => {
   let clock = Date.now();
   const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
   await h.call('/api/config', { rolling: false, firstRetryMinutes: 1 });
   h.fake.setProbeHandler(successfulProbes());
   const id = await create(h);
-  const r = await h.waitRun(id);
-  assert.equal(r.fingerprint.status, 'suspected');
-  assert.equal(r.reviewSource, null);
-  assert.equal(h.fake.adminCalls.length, 0);
-  assert.equal((await h.getState()).accounts[0].degradedStreak, 0);
-  await h.call('/api/scores', { runId: id, score: 0, state: 'degraded' });
-  assert.deepEqual(h.fake.adminCalls.map(x => x.action), ['off']);
+  await h.waitRun(id);
   clock += 60000;
-  h.fake.setProbeHandler(successfulProbes());
-  await h.svc.tickSchedule();
-  const cooldown = (await h.getState()).runs.find(x => x.source === 'cooldown');
-  assert.equal((await h.waitRun(cooldown.id)).status, 'done');
-  await h.svc.tickSchedule();
-  const state = await h.getState();
-  assert.equal(state.accounts[0].degradedStreak, 1);
-  assert.equal(state.accounts[0].on, false);
-  assert.equal(state.runs.length, 2);
-  await h.call('/api/scores', { runId: cooldown.id, score: 60, state: 'schedulable' });
+  h.fake.setProbeHandler((_, res) => res.writeHead(401).end());
+  assert.equal((await h.svc.tickSchedule()).cooldown, 1);
+  const next = (await h.getState()).runs.find(r => r.source === 'cooldown');
+  assert.equal((await h.waitRun(next.id)).reviewScore, null);
+  const held = (await h.getState()).accounts[0];
+  assert.deepEqual([held.state, held.on, held.manualRetests, held.degradedStreak], ['degraded', false, 0, 1]);
+  assert.ok(held.retestAt > clock);
+  await h.call('/api/scores', { runId: id, score: 60 });
+  clock = held.retestAt;
+  assert.equal((await h.svc.tickSchedule()).cooldown, 0);
+  assert.equal((await h.getState()).accounts[0].on, true);
   assert.deepEqual(h.fake.adminCalls.map(c => c.action), ['off', 'on']);
+});
+
+test('quota delays a follow-up, then a single recovery verdict continues the same hold', async t => {
+  let clock = Date.now();
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
+  await h.call('/api/config', { rolling: false, firstRetryMinutes: 1, secondRetryMinutes: 5,
+    recovery: { enabled: true, modelId: '', effort: null } });
+  h.fake.setProbeHandler(successfulProbes());
+  await h.waitRun(await create(h));
+  clock += 60000;
+  h.fake.setProbeHandler((_, res) => res.writeHead(429, { 'retry-after': '90' })
+    .end(JSON.stringify({ error: { type: 'usage_limit_reached' } })));
+  assert.equal((await h.svc.tickSchedule()).cooldown, 1);
+  const next = (await h.getState()).runs.find(r => r.source === 'cooldown');
+  assert.equal((await h.waitRun(next.id)).failureKind, 'rate_limit');
+  assert.equal((await h.getState()).accounts[0].manualRetests, 0);
+  clock += 90000;
+  h.fake.setProbeHandler(successfulProbes());
+  const { cooldown, recovery } = await h.svc.tickSchedule();
+  assert.equal(cooldown, 0);
+  assert.equal(recovery.created, 1);
+  assert.equal((await h.waitRun(recovery.runIds[0])).reviewScore, 0);
+  const a = (await h.getState()).accounts[0];
+  assert.deepEqual([a.manualRetests, a.retestAt, a.rateLimited, a.on], [1, clock + 300000, false, false]);
+  assert.equal((await h.svc.tickSchedule()).cooldown, 0);
+  assert.equal(h.fake.state.probeCalls.length, 7);
+});
+
+test('an early manual retest follows the configured limit even if short cooldown is disabled', async t => {
+  const clock = Date.now();
+  const h = await makeHarness(t, { now: () => clock, scheduleSweepMs: 86400000 });
+  await h.call('/api/config', { rolling: false, cooldownEnabled: false, streakLimit: 1, suspensionDays: 5 });
+  h.fake.setProbeHandler(successfulProbes());
+  await h.waitRun(await create(h));
+  const a = (await h.getState()).accounts[0];
+  assert.deepEqual([a.retestAt, a.manualRetests, a.on], [null, 0, false]);
+  await h.call('/api/config', { cooldownEnabled: true, firstRetryMinutes: 7 });
+  assert.equal((await h.getState()).accounts[0].retestAt, clock + 420000);
+  await h.call('/api/config', { cooldownEnabled: false });
+  h.fake.setProbeHandler(successfulProbes());
+  await h.waitRun(await create(h));
+  const b = (await h.getState()).accounts[0];
+  assert.equal(b.manualRetests, 1);
+  assert.equal(b.suspendedUntil, clock + 5 * 86400000);
 });
 
 for (const concurrency of [1, 8]) {

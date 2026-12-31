@@ -228,7 +228,7 @@ const methodOptions = [
   ['audio-quiz-v1', '音频 + 答题', '听写与逻辑判断', 'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4'],
   [pelicanPrompt.id, '鹈鹕耗时', '按绘图用时评分', 'M21 14a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM9 2h6m-3 0v3m0 9 4-4m2-3 2-2'],
 ];
-const dubiasRule = '核对模型身份。达到判定条件时记录指纹结论，只有人工复评才会应用调度。证据不足时不计分。';
+const dubiasRule = '手动检测疑似降级时自动标记降智，按原模型复测。周期检测只记录结论，证据不足时不计分。';
 const jointPromptIds = new Set(['audio-quiz-v1', dubiasId]);
 const legacyPromptIds = new Set(['dingdong-v1', 'ciallo-v1']);
 const retiredPrompt = {
@@ -450,6 +450,7 @@ function renderPreset(index) {
   details.hidden = !fixed || !preset;
   $(help).textContent = fixed && preset
     ? `使用 vm2api 预设 · 每账号采样 ${preset.samples} 次，异常时最多补采 ${preset.maxRetries} 次。`
+      + (index === 0 ? '疑似降级会自动标记降智并尝试停调。' : '周期检测只记录指纹结论。')
     : promptRule(prompt);
   if (!details.hidden) {
     const rules = [
@@ -1148,7 +1149,7 @@ function fingerprintResult(run) {
   if (!run.fingerprint) return null;
   const { status } = run.fingerprint;
   if (status === 'normal') return { tone: 'ok', label: '指纹匹配', score: Math.max(60, view.data?.threshold ?? 60) };
-  if (status === 'suspected') return { tone: 'warn', label: '疑似降级', score: 0 };
+  if (status === 'suspected') return { tone: run.reviewSource === 'joint' ? 'bad' : 'warn', label: '疑似降级', score: 0 };
   return { tone: 'warn', label: '无法判定' };
 }
 
@@ -1157,6 +1158,9 @@ function fingerprintHint(run) {
   if (!fingerprint) return '';
   if (run.status !== 'done') return '指纹证据不足，本次不计分。';
   if (run.reviewSource === 'manual') return '已人工复评，调度按人工评分和最终状态应用。';
+  if (run.reviewSource === 'joint') {
+    return run.reviewState === 'degraded' ? '已自动评 0 分并标记降智。' : '原模型复测匹配，已自动评 60 分并解除降智。';
+  }
   return `指纹结论只记录，不会更改调度。请通过人工复评确认后应用，建议 ${fingerprint.score} 分。`;
 }
 
@@ -1330,7 +1334,9 @@ function addRetestInfo(wrap, account) {
     const limit = view.data.streakLimit;
     const time = account.retestAt || account.suspendedUntil;
     const when = time ? ` · 复测 ${formatTime(time)}` : ' · 未安排短间隔复测';
-    wrap.append(node('p', 'help error-text', `${kind} · 连续降智 ${account.degradedStreak || 0}/${limit} 次${when}`));
+    const count = account.manualRetests != null ? `已补测 ${account.manualRetests}/${limit} 次`
+      : `连续降智 ${account.degradedStreak || 0}/${limit} 次`;
+    wrap.append(node('p', 'help error-text', `${kind} · ${count}${when}`));
   }
   if (account.retestError) wrap.append(node('p', 'help error-text', account.retestError));
   if (!account.rateLimited) return;
@@ -1537,7 +1543,7 @@ function renderReviewMetaSection() {
     add('指纹概率', Number.isFinite(probability) ? `${(probability * 100).toFixed(1)}%` : null);
     add('采样次数', attempts);
     add('补采次数', retries);
-    if (scored(run)) add('人工评分', `${run.reviewScore} 分`);
+    if (scored(run)) add(run.reviewSource === 'manual' ? '人工评分' : '自动评分', `${run.reviewScore} 分`);
   } else if (assessment) {
     const key = run.promptId === dubiasId && run.reviewSource === 'joint' ? '指纹判定' : run.reviewSource === 'joint' ? '联合判定' : run.reviewSource === 'keyword' ? '关键词判定' : '人工评分';
     add(key, [assessment.label, assessment.reason].filter(Boolean).join(' · '));
@@ -1639,8 +1645,10 @@ function renderReview() {
     const initial = run.reviewScore ?? fingerprintResult(run)?.score ?? view.data?.threshold ?? 60;
     $('#score-range').value = String(initial);
     $('#score-number').value = String(initial);
-    const zeroThreshold = run.fingerprint?.status === 'suspected' && !run.reviewSource && view.data?.threshold === 0;
-    $('#state-override').value = run.reviewOverride || (zeroThreshold ? 'degraded' : '');
+    const suggested = run.fingerprint?.status === 'suspected' ? 'degraded' : 'schedulable';
+    const byScore = initial >= view.data.threshold ? 'schedulable' : 'degraded';
+    const preserve = run.fingerprint && run.reviewSource !== 'manual' && suggested !== byScore;
+    $('#state-override').value = run.reviewOverride || (preserve ? suggested : '');
     const account = view.data ? view.data.accounts.find((a) => a.pin === run.accountPin) : null;
     $('#score-note').value = usesFixedScore(run) ? '' : (run.reviewReason ?? (account?.scoreContext?.runId === run.id ? account.note : ''));
   }

@@ -40,14 +40,15 @@ function holdNextChat(h) {
   return () => waitFor(() => release);
 }
 
-test('three timing failures suspend for two days, then one independent passing probe restores routing', async (t) => {
+test('one manual timing failure and three follow-ups suspend for two days, then one independent passing probe restores routing', async (t) => {
   const h = await setup(t);
   const { runs: [first] } = await startRunAndWait(h, manual);
   assert.equal(first.reviewSource, 'timing');
   assert.equal(first.reviewScore, 0);
-  for (const [streak, minutes] of [[1, 30], [2, 120]]) {
+  for (const [streak, minutes] of [[1, 30], [2, 120], [3, 120]]) {
     const a = account(await h.getState());
     assert.equal(a.degradedStreak, streak);
+    assert.equal(a.manualRetests, streak - 1);
     assert.equal(a.suspendedUntil, null);
     assert.equal(a.retestAt, h.clock.ms + minutes * minute);
     const probe = await h.waitRun(await retest(h, a.retestAt));
@@ -56,7 +57,8 @@ test('three timing failures suspend for two days, then one independent passing p
 
   const until = h.clock.ms + 2 * day;
   const suspended = account(await h.getState());
-  assert.equal(suspended.degradedStreak, 3);
+  assert.equal(suspended.degradedStreak, 4);
+  assert.equal(suspended.manualRetests, 3);
   assert.equal(suspended.suspendedUntil, until);
   assert.equal(suspended.retestAt, until);
   assert.equal(suspended.gate.ownedOff, true);
@@ -66,7 +68,7 @@ test('three timing failures suspend for two days, then one independent passing p
   await h.svc.tickSchedule();
   const before = await h.getState();
   assert.ok(before.schedule.nextRunAt > h.clock.ms);
-  assert.equal(before.runs.length, 3);
+  assert.equal(before.runs.length, 4);
 
   await h.call('/api/config', { schedule: { ...schedule, enabled: false }, minSeconds: 0 });
   const started = holdNextChat(h);
@@ -97,6 +99,9 @@ test('short cooldown skips periodic work but permits early manual testing; anoth
   assert.equal(state.runs.length, 1);
   await h.call('/api/config', { schedule: { ...schedule, enabled: false } });
   await startRunAndWait(h, manual);
+  assert.equal(account(await h.getState()).manualRetests, 1);
+  assert.equal(account(await h.getState()).suspendedUntil, null);
+  await startRunAndWait(h, manual);
   const until = h.clock.ms + 4 * day;
   assert.equal(account(await h.getState()).suspendedUntil, until);
   assert.equal((await h.waitRun(await retest(h, until))).reviewScore, 0);
@@ -121,6 +126,8 @@ test('suspension survives restart and a successful probe leaves a user-disabled 
   h.fake.setOn(A, false);
   await h.call('/api/config', { streakLimit: 1, cooldownEnabled: false, concurrency: 2 });
   await startRunAndWait(h, manual);
+  assert.equal(account(await h.getState()).retestAt, null);
+  await startRunAndWait(h, manual);
   const until = h.clock.ms + 2 * day;
   await h.call('/api/config', { minSeconds: 0 });
   await h.svc.close();
@@ -140,6 +147,7 @@ test('suspension survives restart and a successful probe leaves a user-disabled 
     assert.equal(state.concurrency, 2);
     assert.equal(state.streakLimit, 1);
     assert.equal(account(state).suspendedUntil, until);
+    assert.equal(account(state).manualRetests, 1);
     assert.equal(account(state).gate.ownedOff, false);
     const id = await retest({ svc, getState, clock: h.clock }, until);
     await waitFor(async () => (await getState()).runs.some((r) => r.id === id && r.status === 'done'));
@@ -294,9 +302,9 @@ test('busy subscriptions wait while the free seat tests first, then a sweep fill
 test('a long suspension cancels leftover repeats and a quota error on expiry cannot bypass it', async (t) => {
   const h = await setup(t);
   await h.call('/api/config', { streakLimit: 1 });
-  const { runs } = await startRunAndWait(h, { ...manual, count: 3 });
-  assert.deepEqual(runs.map(r => r.status), ['done', 'cancelled', 'cancelled']);
-  assert.equal(h.fake.chatCalls.length, 1);
+  const { runs } = await startRunAndWait(h, { ...manual, count: 4 });
+  assert.deepEqual(runs.map(r => r.status), ['done', 'done', 'cancelled', 'cancelled']);
+  assert.equal(h.fake.chatCalls.length, 2);
   h.fake.setChatHandler((_, res) => {
     res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '180' });
     res.end(JSON.stringify({ error: { code: 'usage_limit_reached', message: 'quota' } }));
@@ -306,7 +314,8 @@ test('a long suspension cancels leftover repeats and a quota error on expiry can
     const current = account(await h.getState());
     return current.retestAt > h.clock.ms ? current : null;
   });
-  assert.equal(a.degradedStreak, 1);
+  assert.equal(a.degradedStreak, 2);
+  assert.equal(a.manualRetests, 1);
   assert.equal(a.on, false);
   assert.equal(a.retestAt, h.clock.ms + 3 * minute);
   h.fake.setChatHandler(null);
@@ -316,7 +325,7 @@ test('a long suspension cancels leftover repeats and a quota error on expiry can
   assert.equal(next.suspendedUntil, null);
   assert.equal(next.rateLimited, false);
   assert.equal(next.on, true);
-  assert.equal(h.fake.chatCalls.length, 3);
+  assert.equal(h.fake.chatCalls.length, 4);
 });
 
 test('isolation denied leaves the account enabled and does not run a live probe', async (t) => {
