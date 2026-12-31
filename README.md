@@ -31,6 +31,8 @@
 
 **Dubias 模型指纹**　每账号每轮采样 3 次，按账号数和每账号次数累乘。插件使用随包附带的 [89 型号参考库](vendor/NOTICE.md) 在服务器上计算首选型号和库内概率。概率达到 95% 且首选为其他型号时判未通过。置信度不足、目标型号未收录、样本重复或不完整时不计分。库内概率只能比较候选型号，不能证明上游真实身份。
 
+**长响应处理**　Dubias 和音频答题逐条读取流式事件，已处理的事件不会占用下一条的大小配额。只有完整的最终回答才用于判定。单条事件或非流式 JSON 响应最多 8 MiB，Dubias 的最终数字回答仍限制为 16,384 个字符。超过限制时提示具体原因，本轮不计分，不自动重发采样。
+
 **远程部署与鉴权**　浏览器访问部署的 Magpie Web。插件在服务器端向 `MAGPIE_ADDR` 所指的 Magpie 网关发送 `POST /v1/responses`，默认 `127.0.0.1:3425` 指插件所在容器或主机。模型请求由 Magpie 按配置转发，参考库和评分过程不访问外部指纹服务。遇到 HTTP 401 时，本轮在出错的采样处停止且不计分。可按时间和账号在 Magpie 请求记录中检查网关鉴权及上游登录状态。不要分享访问令牌或完整请求头。
 
 **从 v0.11.0 升级**　手动设置、周期计划、排队任务和自动复测沿用原配置，旧双指纹方式自动改为 Dubias，已完成的报告和评分保留。
@@ -114,7 +116,7 @@ magpie plugin list
 
 ```sh
 C=magpie
-PKG=magpie-pelican-eval-0.12.0.tgz
+PKG=magpie-pelican-eval-0.12.1.tgz
 (cd /tmp && sha256sum -c "$PKG.sha256") &&
 docker exec -i "$C" sh -ec '
   dir=/config/magpie/plugin-sources/pelican-eval
@@ -204,7 +206,7 @@ node scripts/ui-smoke.mjs --screenshots
 在 Linux 或 WSL 的 Docker 环境中验证打包结果。脚本使用固定摘要的 Magpie 官方 amd64 镜像，容器没有外部网络，只挂载安装包和测试夹具。测试使用镜像内的 Node.js 和模拟账号，无法代替真实订阅的端到端验证。
 
 ```sh
-bash scripts/docker-check.sh dist/magpie-pelican-eval-0.12.0.tgz
+bash scripts/docker-check.sh dist/magpie-pelican-eval-0.12.1.tgz
 ```
 
 [维护者发布指南](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/releasing.md) · [设计与首次实机验证](https://github.com/BeanPaste233/magpie_pelican_eval/blob/main/docs/pelican-eval-scheduling-final-plan.md) · [Magpie 插件开发文档](https://usemagpie.ai/docs/zh/plugins)

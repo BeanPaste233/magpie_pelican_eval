@@ -6,6 +6,7 @@ import { audioId, fingerprintId, answerProbe, successfulProbes, samples } from '
 import { correctAnswer, heardDigits } from '../lib/joint.mjs';
 import { fingerprintVerdict, fingerprintBank } from '../lib/fingerprints.mjs';
 import { normaliseState } from '../lib/store.mjs';
+import { requestProbe } from '../lib/probe.mjs';
 
 const pin = 'codex/acct-a';
 const modelId = 'codex/gpt-6.3-astra';
@@ -98,6 +99,70 @@ test('Dubias identifies held-out Astra samples in three requests and produces on
   assert.equal(h.fake.chatCalls.length, 0);
   assert.ok(!(await h.call('/api/runs/' + id)).content.includes(samples[0].text));
   assert.equal((await fingerprintBank()).bank.models.length, 89);
+});
+
+async function readProbeChunks(chunks, type = 'text/event-stream') {
+  const body = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  return requestProbe({
+    run: { accountPin: pin, model: modelId }, content: [], baseUrl: 'http://magpie.test',
+    signal: new AbortController().signal, fetchImpl: async () => new Response(body, { headers: { 'content-type': type } }),
+  });
+}
+
+test('probe framing handles split UTF-8, CRLF, comments, multiline data and a final event at EOF', async () => {
+  const response = { status: 'completed', output: [{ type: 'message', role: 'assistant',
+    content: [{ type: 'output_text', text: '七、四、二' }] }] };
+  const json = JSON.stringify(response);
+  const input = Buffer.from(`: keepalive\r\n\r\ndata: {"type":"response.created"}\r\n\r\nevent: response.completed\r\ndata: {"type":"response.completed",\r\ndata: "response":${json}}`);
+  const split = [...input].map(byte => Uint8Array.of(byte));
+  assert.equal(await readProbeChunks(split), '七、四、二');
+  assert.equal(await readProbeChunks([Buffer.from(json)], 'application/json'), '七、四、二');
+  await assert.rejects(readProbeChunks([Buffer.from('data: [DONE]\n\n')]), /未收到完整/);
+  await assert.rejects(readProbeChunks([Buffer.from('data: {"type":"response.completed"')]), /格式无效/);
+});
+
+test('a single oversized event or JSON body is rejected without scoring partial output', async () => {
+  const chunks = Array(129).fill(Buffer.alloc(65536, 120));
+  await assert.rejects(readProbeChunks(chunks), /单条流式事件超过 8 MiB/);
+  await assert.rejects(readProbeChunks(chunks, 'application/json'), /单次 JSON 响应超过 8 MiB/);
+});
+
+test('a final Dubias answer exceeding the sample limit remains unscored', async t => {
+  const h = await setup(t);
+  h.fake.setProbeHandler((_, res) => answerProbe(res, '123 '.repeat(5000)));
+  const run = await h.waitRun(await create(h, fingerprintId));
+  assert.equal(run.status, 'failed');
+  assert.match(run.error, /Dubias 采样回答过长/);
+  assert.equal(run.reviewScore, null);
+  assert.equal(h.fake.state.probeCalls.length, 1);
+  assert.equal(h.fake.adminCalls.length, 0);
+});
+
+test('Dubias completes a third sample over 4 MB of streamed events without replay or loss of usage', async t => {
+  const h = await setup(t);
+  const delta = 'data: ' + JSON.stringify({ type: 'response.reasoning_text.delta', delta: 'x'.repeat(1024) }) + '\r\n\r\n';
+  const padding = delta.repeat(5000);
+  assert.ok(Buffer.byteLength(padding) > 4_000_000);
+  h.fake.setProbeHandler((_, res) => {
+    const index = h.fake.state.probeCalls.length - 1;
+    if (index < 2) return answerProbe(res, samples[index].text);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(padding);
+    const response = { status: 'completed', usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: samples[index].text }] }] };
+    res.end('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\r\n\r\n');
+  });
+  const run = await h.waitRun(await create(h, fingerprintId));
+  assert.equal(run.status, 'done', run.error);
+  assert.equal(run.reviewScore, 60);
+  assert.equal(run.usage.total, 21);
+  assert.equal(h.fake.state.probeCalls.length, 3);
+  assert.ok(!JSON.stringify(await h.call('/api/runs/' + run.id)).includes('x'.repeat(128)));
 });
 
 test('a 401 on sample two stops Dubias, preserves usage and does not change the account', async t => {
